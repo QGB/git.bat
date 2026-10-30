@@ -67,11 +67,44 @@ def kill_process_tree(pid: int, proc: subprocess.Popen = None):
                 pass
 
 
+REPO_URL_SCHEMES = {"http", "https", "ssh", "git", "file"}
+
+
 def looks_like_url(s: str) -> bool:
-    return s.startswith("https://") or s.startswith("git@") or "://" in s
+    """判断字符串是否是 Git 仓库地址，而不是任意的带 scheme 的值。
+
+    只认仓库协议（http/https/ssh/git/file）与 scp 风格 git@host:path。
+    不能再用“包含 :// 就算 URL”的粗判断：否则 `--proxy socks5h://127.0.0.1:41080`
+    里的代理地址会被改写成 `--remote`，最终把 origin 写成代理地址（真实事故）。
+    """
+    if not s:
+        return False
+    if s.startswith("git@"):
+        return ":" in s
+    try:
+        parsed = urlparse(s)
+    except ValueError:
+        return False
+    if parsed.scheme not in REPO_URL_SCHEMES:
+        return False
+    if parsed.scheme == "file":
+        return bool(parsed.path)
+    return bool(parsed.netloc)
+
+
+def is_valid_remote_url(value: str) -> bool:
+    """远端是否可安全使用：仓库地址，或本地路径（如 C:\\repo、/tmp/repo.git、./repo）。
+
+    只拦未知 scheme（socks5h:// 之类），避免把代理地址之类的东西写进 origin。
+    """
+    return looks_like_url(value) or "://" not in value
 
 
 def redact_url(value: str) -> str:
+    # 兼容 `git -c key=url` 形式：先剥掉 KEY= 前缀再脱敏，避免代理凭据写进日志。
+    prefix, sep, target = value.partition("=")
+    if sep and target and "://" in target and "://" not in prefix:
+        return f"{prefix}={redact_url(target)}"
     parsed = urlparse(value)
     if parsed.scheme and parsed.netloc and "@" in parsed.netloc:
         userinfo, host = parsed.netloc.rsplit("@", 1)
@@ -105,6 +138,16 @@ def parse_size_str(val: str) -> int:
 def preprocess_args():
     valid_modes = {"push", "pull", "clone", "config", "init", "list-big", "listbig", "remove-big", "undo"}
     no_ask_aliases = {"--noask", "-noask", "--no-ask", "-y", "-yes"}
+    # 取值型选项：后面的那个 token 是值，绝不能再被当成仓库地址改写。
+    # 之前的 bug：`--proxy socks5h://127.0.0.1:41080` 的代理值被改写成了
+    # `--remote socks5h://...`，把 origin 写坏；显式登记值选项即可根治。
+    value_options = {
+        "--git", "--repo-path", "--repo", "--path", "-path", "-p",
+        "--branch", "-b", "--size", "-s", "--threshold", "--hashes", "--hash",
+        "--proxy", "--config", "-c", "--retry", "-retry", "-r",
+        "--verbose", "-v", "--connect-timeout", "--low-speed-limit",
+        "--low-speed-time", "--max-commit-size",
+    }
     raw = sys.argv[1:]
     url_indices = {i for i, arg in enumerate(raw) if looks_like_url(arg)}
     new, need_auto_user, missing_value, i = [], False, False, 0
@@ -151,6 +194,14 @@ def preprocess_args():
                 need_auto_user = True
                 i += 1
                 continue
+        if arg in value_options:
+            new.append(arg)
+            if i + 1 < len(raw):
+                new.append(raw[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
         if looks_like_url(arg):
             new.extend(["--remote", arg])
             i += 1

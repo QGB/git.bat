@@ -136,7 +136,8 @@ def git_push(git_bin: str, branch: str, repo_root: Path, extra_args: list[str],
              user_arg: str = None, retry_count: int = 10, retry_seconds=5,
              connect_timeout: int = 45, low_speed_limit: int = 1000, low_speed_time: int = 30,
              no_ask: bool = False, lfs_paths: set[str] | None = None,
-             max_commit_bytes: int = 1900 * 1024 * 1024):
+             max_commit_bytes: int = 1900 * 1024 * 1024,
+             network_config: list[str] | None = None):
     EmptyAfterPush = False
     logger.info(f"当前工作目录: {repo_root.resolve()}")
     if not is_git_repository(git_bin, repo_root):
@@ -211,13 +212,13 @@ def git_push(git_bin: str, branch: str, repo_root: Path, extra_args: list[str],
         logger.info("暂存区为空")
 
     is_debug = logger.getEffectiveLevel() <= logging.DEBUG
-    # 注入 HTTP 超时配置（临时生效，不修改全局配置）
+    # 注入 HTTP 超时配置（临时生效，不修改全局配置）；用户透传的 -c 放后面，
+    # 同一个 key 以用户显式设置（--proxy / --config）为准。
     git_config_args = [
         "-c", f"http.connectTimeout={connect_timeout}",
         "-c", f"http.lowSpeedLimit={low_speed_limit}",
         "-c", f"http.lowSpeedTime={low_speed_time}"
-    ]
-    
+    ] + list(network_config or [])
 
     push_targets = commit_ids or [None]
     for index, commit_id in enumerate(push_targets, 1):

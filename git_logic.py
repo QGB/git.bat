@@ -69,11 +69,44 @@ def kill_process_tree(pid: int, proc: subprocess.Popen = None):
                 pass
 
 
+REPO_URL_SCHEMES = {"http", "https", "ssh", "git", "file"}
+
+
 def looks_like_url(s: str) -> bool:
-    return s.startswith("https://") or s.startswith("git@") or "://" in s
+    """判断字符串是否是 Git 仓库地址，而不是任意的带 scheme 的值。
+
+    只认仓库协议（http/https/ssh/git/file）与 scp 风格 git@host:path。
+    不能再用“包含 :// 就算 URL”的粗判断：否则 `--proxy socks5h://127.0.0.1:41080`
+    里的代理地址会被改写成 `--remote`，最终把 origin 写成代理地址（真实事故）。
+    """
+    if not s:
+        return False
+    if s.startswith("git@"):
+        return ":" in s
+    try:
+        parsed = urlparse(s)
+    except ValueError:
+        return False
+    if parsed.scheme not in REPO_URL_SCHEMES:
+        return False
+    if parsed.scheme == "file":
+        return bool(parsed.path)
+    return bool(parsed.netloc)
+
+
+def is_valid_remote_url(value: str) -> bool:
+    """远端是否可安全使用：仓库地址，或本地路径（如 C:\\repo、/tmp/repo.git、./repo）。
+
+    只拦未知 scheme（socks5h:// 之类），避免把代理地址之类的东西写进 origin。
+    """
+    return looks_like_url(value) or "://" not in value
 
 
 def redact_url(value: str) -> str:
+    # 兼容 `git -c key=url` 形式：先剥掉 KEY= 前缀再脱敏，避免代理凭据写进日志。
+    prefix, sep, target = value.partition("=")
+    if sep and target and "://" in target and "://" not in prefix:
+        return f"{prefix}={redact_url(target)}"
     parsed = urlparse(value)
     if parsed.scheme and parsed.netloc and "@" in parsed.netloc:
         userinfo, host = parsed.netloc.rsplit("@", 1)
@@ -107,6 +140,16 @@ def parse_size_str(val: str) -> int:
 def preprocess_args():
     valid_modes = {"push", "pull", "clone", "config", "init", "list-big", "listbig", "remove-big", "undo"}
     no_ask_aliases = {"--noask", "-noask", "--no-ask", "-y", "-yes"}
+    # 取值型选项：后面的那个 token 是值，绝不能再被当成仓库地址改写。
+    # 之前的 bug：`--proxy socks5h://127.0.0.1:41080` 的代理值被改写成了
+    # `--remote socks5h://...`，把 origin 写坏；显式登记值选项即可根治。
+    value_options = {
+        "--git", "--repo-path", "--repo", "--path", "-path", "-p",
+        "--branch", "-b", "--size", "-s", "--threshold", "--hashes", "--hash",
+        "--proxy", "--config", "-c", "--retry", "-retry", "-r",
+        "--verbose", "-v", "--connect-timeout", "--low-speed-limit",
+        "--low-speed-time", "--max-commit-size",
+    }
     raw = sys.argv[1:]
     url_indices = {i for i, arg in enumerate(raw) if looks_like_url(arg)}
     new, need_auto_user, missing_value, i = [], False, False, 0
@@ -153,6 +196,14 @@ def preprocess_args():
                 need_auto_user = True
                 i += 1
                 continue
+        if arg in value_options:
+            new.append(arg)
+            if i + 1 < len(raw):
+                new.append(raw[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
         if looks_like_url(arg):
             new.extend(["--remote", arg])
             i += 1
@@ -790,7 +841,8 @@ def git_clone(git_bin: str, branch: str, remote_url: str, extra_args: list[str],
               sparse_path: str | None = None,
               connect_timeout: int = 45, low_speed_limit: int = 1000,
               low_speed_time: int = 30,
-              retry_count: int = 10, retry_seconds: int = 5):
+              retry_count: int = 10, retry_seconds: int = 5,
+              network_config: list[str] | None = None):
     """
     Clone or resume a repository and download its LFS objects.
 
@@ -823,7 +875,7 @@ def git_clone(git_bin: str, branch: str, remote_url: str, extra_args: list[str],
         """探测远端默认分支，避免 branch=None 时拼出 origin/None。"""
         try:
             result = subprocess.run(
-                [git_bin, "ls-remote", "--symref", remote_url, "HEAD"],
+                [git_bin] + git_config_args + ["ls-remote", "--symref", remote_url, "HEAD"],
                 capture_output=True, text=True, timeout=30,
             )
         except (OSError, subprocess.SubprocessError):
@@ -854,11 +906,12 @@ def git_clone(git_bin: str, branch: str, remote_url: str, extra_args: list[str],
         except OSError:
             return False
 
+    # 内置超时在前、用户透传的 -c 在后：同 key 以用户显式设置为准。
     git_config_args = [
         "-c", f"http.connectTimeout={connect_timeout}",
         "-c", f"http.lowSpeedLimit={low_speed_limit}",
         "-c", f"http.lowSpeedTime={low_speed_time}"
-    ]
+    ] + list(network_config or [])
     clone_args = git_config_args + ["clone", "--progress"]
     if sparse_path:
         clone_args.extend(["--filter=blob:none", "--sparse"])
@@ -1030,12 +1083,14 @@ def git_clone(git_bin: str, branch: str, remote_url: str, extra_args: list[str],
 
 def git_pull(git_bin: str, branch: str, extra_args: list[str], remote_url: str = "",
              connect_timeout: int = 45, low_speed_limit: int = 1000, low_speed_time: int = 30,
-             retry_count: int = 10, retry_seconds: int = 5, repo_root: Path = None):
+             retry_count: int = 10, retry_seconds: int = 5, repo_root: Path = None,
+             network_config: list[str] | None = None):
+    # 内置超时在前、用户透传的 -c 在后：同 key 以用户显式设置为准。
     git_config_args = [
         "-c", f"http.connectTimeout={connect_timeout}",
         "-c", f"http.lowSpeedLimit={low_speed_limit}",
         "-c", f"http.lowSpeedTime={low_speed_time}"
-    ]
+    ] + list(network_config or [])
     pull_args = git_config_args + ["pull", "--progress"] + extra_args + [remote_url, branch]
     run_network_retry(git_bin, pull_args, "拉取", remote_url, branch, retry_count, retry_seconds,
                       logger.getEffectiveLevel() <= logging.DEBUG, cwd=repo_root)
@@ -1043,7 +1098,8 @@ def git_pull(git_bin: str, branch: str, extra_args: list[str], remote_url: str =
     lfs_env = {}
     if logger.getEffectiveLevel() <= logging.DEBUG:
         lfs_env.update({"GIT_CURL_VERBOSE": "1", "GIT_TRACE": "1", "GIT_TRANSFER_TRACE": "1"})
-    if run_shell(git_bin, ["lfs", "pull"], realtime=True, extra_env=lfs_env, cwd=repo_root).returncode != 0:
+    if run_shell(git_bin, git_config_args + ["lfs", "pull"], realtime=True,
+                 extra_env=lfs_env, cwd=repo_root).returncode != 0:
         logger.error("git lfs pull 执行失败：当前 git 未安装 Git LFS 或拉取 LFS 对象出错。"
                      "代码本身已成功拉取，如不依赖 LFS 内容可忽略此项。")
 def extract_remote_user_from_url(remote_url: str) -> str | None:
@@ -1259,7 +1315,8 @@ def git_push(git_bin: str, branch: str, repo_root: Path, extra_args: list[str],
              user_arg: str = None, retry_count: int = 10, retry_seconds=5,
              connect_timeout: int = 45, low_speed_limit: int = 1000, low_speed_time: int = 30,
              no_ask: bool = False, lfs_paths: set[str] | None = None,
-             max_commit_bytes: int = 1900 * 1024 * 1024):
+             max_commit_bytes: int = 1900 * 1024 * 1024,
+             network_config: list[str] | None = None):
     EmptyAfterPush = False
     logger.info(f"当前工作目录: {repo_root.resolve()}")
     if not is_git_repository(git_bin, repo_root):
@@ -1334,13 +1391,13 @@ def git_push(git_bin: str, branch: str, repo_root: Path, extra_args: list[str],
         logger.info("暂存区为空")
 
     is_debug = logger.getEffectiveLevel() <= logging.DEBUG
-    # 注入 HTTP 超时配置（临时生效，不修改全局配置）
+    # 注入 HTTP 超时配置（临时生效，不修改全局配置）；用户透传的 -c 放后面，
+    # 同一个 key 以用户显式设置（--proxy / --config）为准。
     git_config_args = [
         "-c", f"http.connectTimeout={connect_timeout}",
         "-c", f"http.lowSpeedLimit={low_speed_limit}",
         "-c", f"http.lowSpeedTime={low_speed_time}"
-    ]
-    
+    ] + list(network_config or [])
 
     push_targets = commit_ids or [None]
     for index, commit_id in enumerate(push_targets, 1):
@@ -1474,6 +1531,24 @@ def resolve_retry_count(value: int | str) -> int:
                 f"（google.com HTTPS 直连{'成功' if google_reachable else '失败'}）")
     return retry_count
 
+
+def build_network_config(proxy: str, config_items: list[str]) -> list[str]:
+    """把 --proxy / --config(-c) 变成 git 前置的 -c 参数，透传给网络子命令。
+
+    git 只接受 `-c key=value` 出现在子命令之前（`git -c ... push`），
+    不能追加到 `git push` 之后，所以统一由各网络函数拼接在子命令前面。
+    """
+    config_args = []
+    if proxy:
+        config_args.extend(["-c", f"http.proxy={proxy}"])
+    for item in config_items:
+        key, sep, value = item.partition("=")
+        if not sep or not key.strip():
+            logger.critical(f"--config/-c 必须是 KEY=VALUE 形式: {item}")
+            sys.exit(1)
+        config_args.extend(["-c", f"{key.strip()}={value}"])
+    return config_args
+
 def main():
     sys.argv = preprocess_args()
     default_git = os.environ.get("GIT_PATH", "git")
@@ -1504,11 +1579,19 @@ def main():
                         help="低速持续超时时间（秒）")
     parser.add_argument("--max-commit-size", type=parse_size_str, default=1900 * 1024 * 1024,
                         help="单个提交的最大暂存 Blob 大小（默认 1900mb，超过后自动分段）")
+    parser.add_argument("--proxy", default=os.environ.get("GIT_PROXY", ""),
+                        help="本次网络操作的代理（如 socks5h://127.0.0.1:41080），"
+                             "等价于 git -c http.proxy=...；也可用 GIT_PROXY 环境变量")
+    parser.add_argument("--config", "-c", dest="git_config", action="append", default=[],
+                        metavar="KEY=VALUE",
+                        help="透传任意 git 配置给本次 push/pull/clone（可重复），"
+                             "如 -c http.connectTimeout=45；等价于 git -c KEY=VALUE ...")
     parser.add_argument("mode", nargs="?", default="push",
                         choices=["push", "pull", "clone", "config", "init", "list-big", "listbig", "remove-big", "undo"])
     args, extra = parser.parse_known_args()
 
     setup_logging(args.verbose)
+    network_config = build_network_config(args.proxy, args.git_config)
     verify_generated_freshness()
     args.retry = resolve_retry_count(args.retry)
     git_exe = find_git(args.git)
@@ -1535,6 +1618,14 @@ def main():
         args.branch = get_current_branch(git_exe, repo_root) or "main"
     remote_url = (args.remote or get_origin_url(git_exe, repo_root)
                   or get_branch_tracking_url(git_exe, args.branch, repo_root))
+    if remote_url and not is_valid_remote_url(remote_url):
+        # 显式输入/本地配置都只在这两种情况下出现：origin 被写坏，或代理之类
+        # 选项的值被误当成仓库地址。宁可明确失败，也不要推到错误的目标。
+        logger.critical(f"远程地址不是有效的 Git 仓库地址: {redact_url(remote_url)}")
+        logger.critical("只支持 http(s)://、ssh://、git://、git@host:path 或本地路径。"
+                        "若 origin 被写坏，请用 --remote 指定真实地址，"
+                        "或执行 git remote set-url origin <真实地址> 修复。")
+        sys.exit(1)
     clone_branch = args.branch
     clone_subdirectory = None
     explicit_branch = any(option in sys.argv[1:] for option in ("--branch", "-b"))
@@ -1555,6 +1646,8 @@ def main():
         logger.info(f"远程地址: {redact_url(remote_url)}")
     logger.info(f"分支: {clone_branch if args.mode == 'clone' else args.branch}")
     logger.info(f"连接超时: {args.connect_timeout}s | 低速阈值: {args.low_speed_limit}B/s | 低速超时: {args.low_speed_time}s")
+    if network_config:
+        logger.info(f"透传 git 配置: {' '.join(redact_url(item) for item in network_config)}")
 
     try:
         if args.mode == "config":
@@ -1568,6 +1661,7 @@ def main():
                       low_speed_limit=args.low_speed_limit,
                       low_speed_time=args.low_speed_time,
                       retry_count=args.retry,
+                      network_config=network_config,
                     )
             logger.info("✅ clone 及 LFS 大文件恢复完成！")
             return
@@ -1615,7 +1709,8 @@ def main():
                      connect_timeout=args.connect_timeout,
                      low_speed_limit=args.low_speed_limit,
                      low_speed_time=args.low_speed_time,
-                     repo_root=repo_root)
+                     repo_root=repo_root,
+                     network_config=network_config)
         elif args.mode == "push":
             git_push(git_exe, args.branch, repo_root, extra, args.commit_msg, remote_url,
                      args.user, args.retry,
@@ -1623,12 +1718,13 @@ def main():
                      low_speed_limit=args.low_speed_limit,
                      low_speed_time=args.low_speed_time,
                      no_ask=args.no_ask, lfs_paths=large_files,
-                     max_commit_bytes=args.max_commit_size)
+                     max_commit_bytes=args.max_commit_size,
+                     network_config=network_config)
         logger.info("✅ 操作结束！")
     except KeyboardInterrupt:
         logger.warning("\n[CANCEL] 用户手动终止。")
         sys.exit(130)
-GENERATED_SOURCE_STAMP = "25e3d261d072ae598856ec330532041a06a0c9d28f653e277077b8ed264ecba1"
+GENERATED_SOURCE_STAMP = "a26e968866d9f1a22929bfd09a7875126957696ae1a0f3d4a54a4d83d31d21c7"
 GENERATED_SOURCE_FILES = ('shared.py', 'core.py', 'lfs.py', 'network.py', 'identity.py', 'commit.py', 'history.py', 'cli.py', 'generate_single_file.py')
 if __name__ == "__main__":
     main()

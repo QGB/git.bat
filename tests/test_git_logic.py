@@ -129,10 +129,28 @@ class PureFunctionTests(unittest.TestCase):
             finally:
                 git_logic.logger.setLevel(original_level)
         run_shell.assert_called_once_with(
-            "git", ["lfs", "pull"], realtime=True,
+            "git",
+            ["-c", "http.connectTimeout=45", "-c", "http.lowSpeedLimit=1000",
+             "-c", "http.lowSpeedTime=30", "lfs", "pull"],
+            realtime=True,
             extra_env={"GIT_CURL_VERBOSE": "1", "GIT_TRACE": "1", "GIT_TRANSFER_TRACE": "1"},
             cwd=Path("/tmp/repository"),
         )
+
+    def test_git_pull_forwards_network_config_as_git_c_prefix(self):
+        network_config = ["-c", "http.proxy=socks5h://127.0.0.1:41080"]
+        expected = ["-c", "http.connectTimeout=45", "-c", "http.lowSpeedLimit=1000",
+                    "-c", "http.lowSpeedTime=30"] + network_config
+        with patch.object(git_logic, "run_network_retry") as run_network_retry, \
+                patch.object(git_logic, "run_shell") as run_shell:
+            git_logic.git_pull(
+                "git", "main", [], "https://example.invalid/repo.git",
+                retry_count=1, repo_root=Path("/tmp/repository"),
+                network_config=network_config,
+            )
+        # -c 必须在子命令之前：pull 的参数、以及随后的 lfs pull 都要带上。
+        self.assertEqual(run_network_retry.call_args.args[1][:len(expected)], expected)
+        self.assertEqual(run_shell.call_args.args[1], expected + ["lfs", "pull"])
 
     def test_github_permission_denial_is_not_treated_as_network_error(self):
         result = subprocess.CompletedProcess(
@@ -230,6 +248,55 @@ class PureFunctionTests(unittest.TestCase):
         with patch.object(sys, "argv", argv):
             result = git_logic.preprocess_args()
         self.assertEqual(result, argv)
+
+    def test_preprocess_args_does_not_treat_proxy_value_as_remote(self):
+        argv = [
+            "git_logic.py", "push", "-b", "main",
+            "https://github.com/acme/demo.git", "-r", "999",
+            "--proxy", "socks5h://127.0.0.1:41080",
+        ]
+        with patch.object(sys, "argv", argv):
+            result = git_logic.preprocess_args()
+        self.assertEqual(
+            result,
+            ["git_logic.py", "push", "-b", "main", "--remote",
+             "https://github.com/acme/demo.git", "-r", "999",
+             "--proxy", "socks5h://127.0.0.1:41080"],
+        )
+
+    def test_preprocess_args_keeps_config_pairs_untouched(self):
+        argv = ["git_logic.py", "push", "--config",
+                "http.proxy=socks5h://127.0.0.1:41080", "-c", "http.connectTimeout=45"]
+        with patch.object(sys, "argv", argv):
+            self.assertEqual(git_logic.preprocess_args(), argv)
+
+    def test_looks_like_url_only_accepts_repository_addresses(self):
+        for value in ("https://github.com/acme/demo.git",
+                      "ssh://git@github.com/acme/demo.git",
+                      "git@github.com:acme/demo.git",
+                      "file:///tmp/repo.git"):
+            self.assertTrue(git_logic.looks_like_url(value), value)
+        for value in ("socks5h://127.0.0.1:41080",
+                      "http.proxy=socks5h://127.0.0.1:41080", "main", ""):
+            self.assertFalse(git_logic.looks_like_url(value), value)
+
+    def test_is_valid_remote_url_rejects_unknown_schemes_but_allows_local_paths(self):
+        for value in ("https://github.com/acme/demo.git", "git@github.com:acme/demo.git",
+                      "file:///tmp/repo.git", r"C:\repos\demo.git", "/tmp/repo.git", "./repo"):
+            self.assertTrue(git_logic.is_valid_remote_url(value), value)
+        self.assertFalse(git_logic.is_valid_remote_url("socks5h://127.0.0.1:41080"))
+
+    def test_build_network_config_turns_proxy_and_config_into_git_c(self):
+        self.assertEqual(git_logic.build_network_config("", []), [])
+        self.assertEqual(
+            git_logic.build_network_config("socks5h://127.0.0.1:41080",
+                                           ["http.version=HTTP/1.1"]),
+            ["-c", "http.proxy=socks5h://127.0.0.1:41080",
+             "-c", "http.version=HTTP/1.1"],
+        )
+        with self.assertRaises(SystemExit) as error:
+            git_logic.build_network_config("", ["http.proxy"])
+        self.assertEqual(error.exception.code, 1)
 
     def test_preprocess_args_keeps_empty_commit_message_as_parse_error(self):
         argv = ["git_logic.py", "https://github.com/acme/demo", "-m"]

@@ -125,7 +125,8 @@ def git_clone(git_bin: str, branch: str, remote_url: str, extra_args: list[str],
               sparse_path: str | None = None,
               connect_timeout: int = 45, low_speed_limit: int = 1000,
               low_speed_time: int = 30,
-              retry_count: int = 10, retry_seconds: int = 5):
+              retry_count: int = 10, retry_seconds: int = 5,
+              network_config: list[str] | None = None):
     """
     Clone or resume a repository and download its LFS objects.
 
@@ -158,7 +159,7 @@ def git_clone(git_bin: str, branch: str, remote_url: str, extra_args: list[str],
         """探测远端默认分支，避免 branch=None 时拼出 origin/None。"""
         try:
             result = subprocess.run(
-                [git_bin, "ls-remote", "--symref", remote_url, "HEAD"],
+                [git_bin] + git_config_args + ["ls-remote", "--symref", remote_url, "HEAD"],
                 capture_output=True, text=True, timeout=30,
             )
         except (OSError, subprocess.SubprocessError):
@@ -189,11 +190,12 @@ def git_clone(git_bin: str, branch: str, remote_url: str, extra_args: list[str],
         except OSError:
             return False
 
+    # 内置超时在前、用户透传的 -c 在后：同 key 以用户显式设置为准。
     git_config_args = [
         "-c", f"http.connectTimeout={connect_timeout}",
         "-c", f"http.lowSpeedLimit={low_speed_limit}",
         "-c", f"http.lowSpeedTime={low_speed_time}"
-    ]
+    ] + list(network_config or [])
     clone_args = git_config_args + ["clone", "--progress"]
     if sparse_path:
         clone_args.extend(["--filter=blob:none", "--sparse"])
@@ -365,12 +367,14 @@ def git_clone(git_bin: str, branch: str, remote_url: str, extra_args: list[str],
 
 def git_pull(git_bin: str, branch: str, extra_args: list[str], remote_url: str = "",
              connect_timeout: int = 45, low_speed_limit: int = 1000, low_speed_time: int = 30,
-             retry_count: int = 10, retry_seconds: int = 5, repo_root: Path = None):
+             retry_count: int = 10, retry_seconds: int = 5, repo_root: Path = None,
+             network_config: list[str] | None = None):
+    # 内置超时在前、用户透传的 -c 在后：同 key 以用户显式设置为准。
     git_config_args = [
         "-c", f"http.connectTimeout={connect_timeout}",
         "-c", f"http.lowSpeedLimit={low_speed_limit}",
         "-c", f"http.lowSpeedTime={low_speed_time}"
-    ]
+    ] + list(network_config or [])
     pull_args = git_config_args + ["pull", "--progress"] + extra_args + [remote_url, branch]
     run_network_retry(git_bin, pull_args, "拉取", remote_url, branch, retry_count, retry_seconds,
                       logger.getEffectiveLevel() <= logging.DEBUG, cwd=repo_root)
@@ -378,6 +382,7 @@ def git_pull(git_bin: str, branch: str, extra_args: list[str], remote_url: str =
     lfs_env = {}
     if logger.getEffectiveLevel() <= logging.DEBUG:
         lfs_env.update({"GIT_CURL_VERBOSE": "1", "GIT_TRACE": "1", "GIT_TRANSFER_TRACE": "1"})
-    if run_shell(git_bin, ["lfs", "pull"], realtime=True, extra_env=lfs_env, cwd=repo_root).returncode != 0:
+    if run_shell(git_bin, git_config_args + ["lfs", "pull"], realtime=True,
+                 extra_env=lfs_env, cwd=repo_root).returncode != 0:
         logger.error("git lfs pull 执行失败：当前 git 未安装 Git LFS 或拉取 LFS 对象出错。"
                      "代码本身已成功拉取，如不依赖 LFS 内容可忽略此项。")
