@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-import os, time, json, base64, hashlib, requests, sys
+import os, time, json, base64, hashlib, requests, sys, contextlib
 requests.packages.urllib3.disable_warnings()
 
 _py_repr = repr  # 保存内置 repr，防止后面形参遮蔽
@@ -214,6 +214,8 @@ class CodeupError(Exception):
 
 _repo_cache = {}
 _lfs_identity_cache = {}
+# 可选进度回调：大型上传时由外部挂接，用于实时统计并发上传速度
+PROGRESS_HOOK = None
 
 
 class _ProgressStream:
@@ -244,10 +246,17 @@ class _ProgressStream:
             chunk = self.payload[self.offset:self.offset + size]
 
         self.offset += len(chunk)
+        hook = globals().get("PROGRESS_HOOK")
+        if hook:
+            try:
+                hook(len(chunk))
+            except Exception:
+                pass
         elapsed = time.time() - self.start_time
         speed = (self.offset / 1024 / 1024) / elapsed if elapsed > 0 else 0
-        print(f"\r{self.prefix}:{self.offset/1024/1024:.2f}/{self.length/1024/1024:.2f}MB "
-              f"{speed:.2f}MB/s", end="", flush=True)
+        if hook is None:
+            print(f"\r{self.prefix}:{self.offset/1024/1024:.2f}/{self.length/1024/1024:.2f}MB "
+                  f"{speed:.2f}MB/s", end="", flush=True)
 
         if self.offset >= self.length:
             self.finish_time = time.time()
@@ -594,7 +603,8 @@ def upload_openapi(data, repo_name=DEFAULT_REPO, file_path=None, token=None, dom
 # ============================================================
 def upload_lfs(data, repo_name=DEFAULT_REPO, file_path=None, token=None, domain=None,
                org_id=DEFAULT_ORG_ID, branch=None, visibility=None,
-               commit_message=None, overwrite=True, timeout=DEFAULT_TIMEOUT):
+               commit_message=None, overwrite=True, timeout=DEFAULT_TIMEOUT,
+               commit_lock=None):
     token = token or DEFAULT_TOKEN
     domain = domain or DEFAULT_DOMAIN
     repo_name = repo_name or DEFAULT_REPO
@@ -651,10 +661,12 @@ def upload_lfs(data, repo_name=DEFAULT_REPO, file_path=None, token=None, domain=
     commit_message = commit_message or _auto_msg_from_bytes(data)
     print("[*] 正在提交 LFS 指针 (Pointer) 到代码库...")
 
-    return upload_openapi(pointer_bytes, repo_name=repo_name, file_path=file_path,
-                          token=token, domain=domain, org_id=org_id, branch=branch,
-                          visibility=visibility, commit_message=commit_message,
-                          overwrite=overwrite, timeout=timeout)
+    # 同一分支的指针提交串行化，避免并发 CreateFile 触发 403
+    with (commit_lock or contextlib.nullcontext()):
+        return upload_openapi(pointer_bytes, repo_name=repo_name, file_path=file_path,
+                              token=token, domain=domain, org_id=org_id, branch=branch,
+                              visibility=visibility, commit_message=commit_message,
+                              overwrite=overwrite, timeout=timeout)
 
 
 lfs_upload = upload_lfs
@@ -665,7 +677,8 @@ lfs_upload = upload_lfs
 # ============================================================
 def upload(data, repo_name=DEFAULT_REPO, file_path=None, token=None, domain=None,
            org_id=DEFAULT_ORG_ID, branch=None, visibility=None,
-           commit_message=None, overwrite=True, timeout=None, print_req=False):
+           commit_message=None, overwrite=True, timeout=None, print_req=False,
+           commit_lock=None):
     """
     对外统一的智能上传接口：
       - <= 50MB: OpenAPI 普通上传
@@ -685,7 +698,8 @@ def upload(data, repo_name=DEFAULT_REPO, file_path=None, token=None, domain=None
         if size > MAX_OPENAPI_SIZE:
             print(f"\n[!] 自动判断: 数据大小 {size/1024/1024:.2f}MB > 50MB，自动切入 LFS 模式...")
             return upload_lfs(data, repo_name, file_path, token, domain, org_id, branch,
-                              visibility, commit_message, overwrite, timeout)
+                              visibility, commit_message, overwrite, timeout,
+                              commit_lock=commit_lock)
         else:
             print(f"\n[*] 自动判断: 数据大小 {size/1024/1024:.2f}MB <= 50MB，使用常规 OpenAPI 模式...")
             return upload_openapi(data, repo_name, file_path, token, domain, org_id, branch,

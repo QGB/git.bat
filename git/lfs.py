@@ -116,9 +116,7 @@ def init_lfs(git_bin: str, repo_root: Path = None) -> bool:
 
 
 def remove_stale_index_lock(git_bin: str, repo_root: Path) -> bool:
-    """Remove an abandoned index lock, but never remove one held by Git.
-remove_stale_index_lock 在 Windows 上必然返回 False 暂不修复    
-    """
+    """Remove an abandoned index lock, but never remove one held by Git."""
     result = subprocess.run(
         [git_bin, "rev-parse", "--git-path", "index.lock"],
         cwd=repo_root,
@@ -132,6 +130,27 @@ remove_stale_index_lock 在 Windows 上必然返回 False 暂不修复
         lock_path = repo_root / lock_path
     if not lock_path.exists():
         return True
+
+    if sys.platform == "win32":
+        # Windows 没有 fuser/lsof：用 tasklist 判断是否有 git 进程。
+        # 有 git 在跑就明确提示“并发执行”，没有则按中断遗留的锁清理。
+        try:
+            tasklist = subprocess.run(["tasklist", "/FI", "IMAGENAME eq git.exe", "/NH"],
+                                      capture_output=True, text=True, errors="replace")
+            has_git = "git.exe" in (tasklist.stdout or "").lower()
+        except OSError:
+            has_git = True
+        if has_git:
+            logger.error(f"检测到 git.exe 正在运行，索引锁可能被其他进程占用，"
+                         f"请等待其结束后重试: {lock_path}")
+            return False
+        try:
+            lock_path.unlink()
+            logger.warning(f"已清理中断后遗留的 Git 索引锁: {lock_path}")
+            return True
+        except OSError as exc:
+            logger.error(f"无法清理 Git 索引锁 {lock_path}: {exc}")
+            return False
 
     fuser = shutil.which("fuser")
     lsof = shutil.which("lsof")

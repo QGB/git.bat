@@ -7,7 +7,7 @@ from .core import (find_git, get_branch_tracking_url, get_current_branch, get_or
                    verify_generated_freshness)
 from .lfs import (check_lfs_available, clean_and_apply_lfs, init_lfs, install_lfs,
                   parse_github_subdirectory_url, scan_large_files, set_remote)
-from .network import git_clone, git_pull
+from .network import ensure_github_repository, github_credentials, git_clone, git_pull
 from .identity import apply_git_user_config
 from .commit import git_push
 from .history import git_list_big, git_remove_big
@@ -69,7 +69,7 @@ def main():
     sys.argv = preprocess_args()
     default_git = os.environ.get("GIT_PATH", "git")
     configured_branch = os.environ.get("BRANCH") or 'main'
-    parser = argparse.ArgumentParser(description="Git Auto LFS Tool")
+    parser = argparse.ArgumentParser(description="Git Auto LFS Tool", allow_abbrev=False)
     parser.add_argument("--git", default=default_git, help="git 可执行文件路径")
     parser.add_argument("--repo-path", "--repo", "--path", "-path", "-p", dest="repo_path", default=".",
                         help="指定 Git 仓库路径，默认使用当前目录")
@@ -84,6 +84,12 @@ def main():
                         help="非交互模式：自动确认初始化并跳过用户配置询问")
     parser.add_argument("--retry", "-retry", "-r", type=parse_retry_count, default="auto",
                         help="Push/Pull 失败重试次数（默认 auto：google.com 可直连按海外 3 次，不可直连按国内 99 次）")
+    parser.add_argument("--create-repo", "--create", "-create", dest="create_repo", action="store_true",
+                        default=None,
+                        help="强制启用 GitHub 仓库自动创建（默认：远程地址带 ghp_/github_pat_ token 时自动启用）")
+    parser.add_argument("--no-create-repo", "--no-create", "-no-create", dest="create_repo",
+                        action="store_false",
+                        help="关闭 GitHub 仓库自动创建：仓库不存在时按普通推送失败处理")
     parser.add_argument("--verbose", "-v", type=int, default=2,
                         help="日志级别: 0=Error, 1=Warn, 2=Info, 3=Debug")
     # 新增网络超时相关参数
@@ -102,14 +108,18 @@ def main():
                         metavar="KEY=VALUE",
                         help="透传任意 git 配置给本次 push/pull/clone（可重复），"
                              "如 -c http.connectTimeout=45；等价于 git -c KEY=VALUE ...")
+    parser.add_argument("--count", "-n", type=int, default=5,
+                        help="log 模式显示的提交条数（默认 5）")
     parser.add_argument("mode", nargs="?", default="push",
-                        choices=["push", "pull", "clone", "config", "init", "list-big", "listbig", "remove-big", "undo"])
+                        choices=["push", "pull", "clone", "config", "init", "list-big", "listbig", "remove-big", "undo", "log"])
     args, extra = parser.parse_known_args()
 
     setup_logging(args.verbose)
     network_config = build_network_config(args.proxy, args.git_config)
     verify_generated_freshness()
-    args.retry = resolve_retry_count(args.retry)
+    # 只有真正走网络的模式才需要探测 google 连通性；log/init/undo 等别白等 5 秒。
+    if args.mode in ("push", "pull", "clone", "remove-big"):
+        args.retry = resolve_retry_count(args.retry)
     git_exe = find_git(args.git)
     repo_root = Path(args.repo_path).expanduser().resolve()
     if not repo_root.is_dir():
@@ -118,8 +128,10 @@ def main():
     os.chdir(repo_root)
     if args.mode == "push" and not is_git_repository(git_exe, repo_root):
         logger.warning("当前目录尚未初始化 Git 仓库。")
-        choice = "yes" if args.no_ask else ""
-        if not args.no_ask:
+        # 自动建库依赖显式 URL 里的 token；此时 init 也一并自动确认，避免中途还要回车。
+        auto_create_repo = args.create_repo is not False and bool(github_credentials(args.remote or ""))
+        choice = "yes" if (args.no_ask or auto_create_repo) else ""
+        if not args.no_ask and not auto_create_repo:
             try:
                 choice = input("是否执行 git init 初始化当前目录？[Y/n]: ").strip().lower()
             except KeyboardInterrupt:
@@ -130,6 +142,9 @@ def main():
         if run_shell(git_exe, ["init"], cwd=repo_root).returncode != 0:
             logger.error("git init 失败")
             sys.exit(1)
+    if args.mode == "log" and not is_git_repository(git_exe, repo_root):
+        logger.critical(f"当前目录不是 Git 仓库，无法查看历史: {repo_root}")
+        sys.exit(1)
     if not args.branch and args.mode in ("push", "pull"):
         args.branch = get_current_branch(git_exe, repo_root) or "main"
     remote_url = (args.remote or get_origin_url(git_exe, repo_root)
@@ -150,13 +165,24 @@ def main():
         if url_branch and not explicit_branch:
             args.branch = url_branch
             clone_branch = url_branch
-    if not remote_url and args.mode not in ("list-big", "listbig", "remove-big", "undo"):
+    if not remote_url and args.mode not in ("list-big", "listbig", "remove-big", "undo", "log"):
         logger.critical("未提供远程仓库地址，且未找到 origin/tracking 配置。")
         sys.exit(1)
+    if args.create_repo is not False and remote_url and args.mode in ("push", "init"):
+        # 默认：URL 里有 GitHub token 就自动建库（可用 --no-create-repo 关闭）；
+        # --create-repo 即使没有 token 也强制执行一次（内部会跳过并给出提示）。
+        if args.create_repo or github_credentials(remote_url):
+            ensured_url = ensure_github_repository(remote_url, proxy=args.proxy,
+                                                   timeout=args.connect_timeout,
+                                                   fallback_name=repo_root.name)
+            if ensured_url is None:
+                logger.critical("自动创建远程仓库失败，已终止。")
+                sys.exit(1)
+            remote_url = ensured_url
     threshold_bytes = args.threshold if args.threshold > 0 else parse_size_str(args.size)
     logger.info(f"仓库路径: {repo_root.absolute()}")
     logger.info(f"Git程序: {git_exe}")
-    if args.mode != "init":
+    if args.mode not in ("init", "log"):
         logger.info(f"文件限制: {threshold_bytes / 1024 / 1024:.2f} MB ({threshold_bytes} 字节)")
     if remote_url:
         logger.info(f"远程地址: {redact_url(remote_url)}")
@@ -166,6 +192,25 @@ def main():
         logger.info(f"透传 git 配置: {' '.join(redact_url(item) for item in network_config)}")
 
     try:
+        if args.mode == "log":
+            if args.count < 1:
+                logger.critical(f"-n/--count 必须是正整数: {args.count}")
+                sys.exit(1)
+            logger.info(f"===== 最近 {args.count} 次提交 =====")
+            # %s 后接 %n%n：git 在条目之间还会补一个换行，最终每条之间空两行，
+            # 长 subject 自动折行后也不会糊成一片。
+            result = run_shell(
+                git_exe,
+                ["--no-pager", "log", "-n", str(args.count), "--date=short",
+                 "--pretty=format:%h | %ad | %an | %s%n%n"] + extra,
+                realtime=True, cwd=repo_root,
+            )
+            print()
+            if result.returncode != 0:
+                logger.error("git log 执行失败")
+                sys.exit(1)
+            logger.info("✅ 历史查询结束！")
+            return
         if args.mode == "config":
             logger.info("===== 根据远程 URL 配置当前仓库用户 =====")
             apply_git_user_config(git_exe, remote_url, "AUTO", args.no_ask, repo_root)

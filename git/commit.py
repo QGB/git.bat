@@ -1,3 +1,6 @@
+import queue
+import threading
+
 from .shared import Path, logging, os, subprocess, sys, tempfile
 from .core import is_git_repository, logger, run_shell, stime
 from .lfs import remove_stale_index_lock, renormalize_lfs, verify_staged_lfs_files
@@ -64,8 +67,13 @@ def get_staged_blob_sizes(git_bin: str, repo_root: Path) -> list[tuple[str, int]
 
 
 def commit_staged_changes(git_bin: str, repo_root: Path, commit_msg: str,
-                          max_commit_bytes: int) -> list[str] | None:
-    """Commit staged files in bounded batches when a single commit is too large."""
+                          max_commit_bytes: int,
+                          on_commit=None) -> list[str] | None:
+    """Commit staged files in bounded batches when a single commit is too large.
+
+    on_commit(commit_id, index, total) 在每段提交完成后立刻回调，用于“提交一段、推送一段”，
+    避免全部提交做完才开始上传。
+    """
     staged = get_staged_blob_sizes(git_bin, repo_root)
     if not staged:
         return None
@@ -75,7 +83,12 @@ def commit_staged_changes(git_bin: str, repo_root: Path, commit_msg: str,
             return None
         result = subprocess.run([git_bin, "rev-parse", "HEAD"], cwd=repo_root,
                                 capture_output=True, text=True)
-        return [result.stdout.strip()] if result.returncode == 0 else None
+        if result.returncode != 0:
+            return None
+        commit_id = result.stdout.strip()
+        if on_commit is not None:
+            on_commit(commit_id, 1, 1)
+        return [commit_id]
 
     batches = []
     current, current_size = [], 0
@@ -128,7 +141,72 @@ def commit_staged_changes(git_bin: str, repo_root: Path, commit_msg: str,
             return None
         committed_ids.append(commit_result.stdout.strip())
         logger.info(f"✅ 已提交第 {index}/{len(batches)} 段，文件数: {len(batch)}")
+        if on_commit is not None:
+            on_commit(committed_ids[-1], index, len(batches))
     return committed_ids
+
+
+def remote_branch_sha(git_bin: str, remote_url: str, branch: str,
+                      config_args: list[str], timeout: int = 90) -> tuple[bool, str | None]:
+    """查询远端分支当前指向，返回 (查询是否成功, sha)。
+
+    这是“边缘能力”：查不到就返回 False，由调用方退回整分支推送，绝不阻塞主流程。
+    GIT_TERMINAL_PROMPT=0 + stdin=DEVNULL 防止凭据过期时 ls-remote 交互式卡死。
+    """
+    try:
+        result = subprocess.run(
+            [git_bin] + config_args + ["ls-remote", "--heads", remote_url, f"refs/heads/{branch}"],
+            capture_output=True, text=True, timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False, None
+    if result.returncode != 0:
+        return False, None
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] == f"refs/heads/{branch}":
+            return True, parts[0]
+    return True, None
+
+
+def list_unpushed_commits(git_bin: str, repo_root: Path, remote_url: str, branch: str,
+                          config_args: list[str]) -> list[str] | None:
+    """按“父先子后”列出远端分支上还没有的本地提交。
+
+    返回 None 表示无法安全逐段续推（远端查询失败 / 远端还没有该分支 /
+    远端提交本地不存在 / 历史已分叉），调用方应退回整分支推送；
+    返回空列表表示本地与远端已同步。
+    """
+    ok, remote_sha = remote_branch_sha(git_bin, remote_url, branch, config_args)
+    if not ok:
+        logger.warning("无法查询远端分支状态，本次按整分支推送。")
+        return None
+    if remote_sha is None:
+        logger.info(f"远端还没有 {branch} 分支，本次按整分支推送。")
+        return None
+
+    head = subprocess.run([git_bin, "rev-parse", "--verify", "HEAD"], cwd=repo_root,
+                          capture_output=True, text=True)
+    if head.returncode != 0 or not head.stdout.strip():
+        return None
+    if head.stdout.strip() == remote_sha:
+        return []
+
+    # 远端提交必须是本地 HEAD 的祖先，才谈得上“从断点往上续推”。
+    ancestor = subprocess.run([git_bin, "merge-base", "--is-ancestor", remote_sha, "HEAD"],
+                              cwd=repo_root, capture_output=True, text=True)
+    if ancestor.returncode != 0:
+        logger.warning(f"远端 {branch}({remote_sha[:7]}) 不是本地历史的祖先"
+                       "（历史已分叉或本地缺少该提交），无法逐段续推，本次按整分支推送。")
+        return None
+
+    rev = subprocess.run([git_bin, "rev-list", "--reverse", "--topo-order", f"{remote_sha}..HEAD"],
+                         cwd=repo_root, capture_output=True, text=True)
+    if rev.returncode != 0:
+        return None
+    return [line.strip() for line in rev.stdout.splitlines() if line.strip()]
 
 
 def git_push(git_bin: str, branch: str, repo_root: Path, extra_args: list[str],
@@ -194,6 +272,52 @@ def git_push(git_bin: str, branch: str, repo_root: Path, extra_args: list[str],
                 max_file = rel.replace("\\", "/")
         commit_msg = (f"[{max_file} {max_size}B] {stime()} {str(SCRIPT_FILE)[-20:]} auto"
                       if max_file else f" auto {stime()}")
+    is_debug = logger.getEffectiveLevel() <= logging.DEBUG
+    # 注入 HTTP 超时配置（临时生效，不修改全局配置）；用户透传的 -c 放后面，
+    # 同一个 key 以用户显式设置（--proxy / --config）为准。
+    git_config_args = [
+        "-c", f"http.connectTimeout={connect_timeout}",
+        "-c", f"http.lowSpeedLimit={low_speed_limit}",
+        "-c", f"http.lowSpeedTime={low_speed_time}",
+        # LFS 上传统一按二进制发送：不做 Content-Type 嗅探（否则文本文件会被识别为
+        # text/plain，GIT_CURL_VERBOSE 下 git-lfs 会把文件正文整段打印到控制台）。
+        "-c", "lfs.contenttype=false"
+    ] + list(network_config or [])
+
+    def push_target(commit_id: str | None, index: int = 1, total: int = 1) -> None:
+        push_args = git_config_args + ["push", "-v", "--progress"] + extra_args
+        if commit_id:
+            push_args.extend([remote_url, f"{commit_id}:refs/heads/{branch}"])
+        else:
+            push_args.extend([remote_url, branch])
+        run_network_retry(git_bin, push_args,
+                          f"推送第 {index}/{total} 段" if total > 1 else "推送",
+                          remote_url, branch, retry_count, retry_seconds, is_debug)
+
+    # 本地提交与网络传输并行：提交线程每完成一段就入队，后台推送线程按顺序逐段串行上传。
+    push_queue: "queue.Queue" = queue.Queue()
+    push_errors: list = []
+
+    def push_worker() -> None:
+        while True:
+            item = push_queue.get()
+            if item is None:
+                break
+            commit_id, index, total = item
+            try:
+                push_target(commit_id, index, total)
+            except SystemExit as exc:
+                push_errors.append(exc.code if isinstance(exc.code, int) else 1)
+                break
+            except BaseException as exc:
+                push_errors.append(exc)
+                break
+
+    def enqueue_commit(commit_id: str, index: int, total: int) -> None:
+        push_queue.put((commit_id, index, total))
+
+    worker = threading.Thread(target=push_worker, name="push-worker", daemon=True)
+
     commit_ids = []
     if changed_files:
         logger.info(f"变更文件: {len(changed_files)} 个" + (
@@ -203,33 +327,36 @@ def git_push(git_bin: str, branch: str, repo_root: Path, extra_args: list[str],
                 with open(repo_root / "ReadMe.md", 'rb') as fh:
                     if b'#EmptyAfterPush' in fh.read():
                         EmptyAfterPush = True
-        commit_ids = commit_staged_changes(git_bin, repo_root, commit_msg, max_commit_bytes)
+        worker.start()
+        try:
+            commit_ids = commit_staged_changes(git_bin, repo_root, commit_msg, max_commit_bytes,
+                                               on_commit=enqueue_commit)
+        finally:
+            push_queue.put(None)
+            worker.join()
+        if push_errors:
+            error = push_errors[0]
+            if isinstance(error, int):
+                sys.exit(error)
+            raise error
         if not commit_ids:
             logger.error("git commit 失败。")
             logger.error("请查看上方 Git 输出；可执行 git status 和 git diff --cached 进一步确认暂存内容。")
             sys.exit(1)
     else:
         logger.info("暂存区为空")
-
-    is_debug = logger.getEffectiveLevel() <= logging.DEBUG
-    # 注入 HTTP 超时配置（临时生效，不修改全局配置）；用户透传的 -c 放后面，
-    # 同一个 key 以用户显式设置（--proxy / --config）为准。
-    git_config_args = [
-        "-c", f"http.connectTimeout={connect_timeout}",
-        "-c", f"http.lowSpeedLimit={low_speed_limit}",
-        "-c", f"http.lowSpeedTime={low_speed_time}"
-    ] + list(network_config or [])
-
-    push_targets = commit_ids or [None]
-    for index, commit_id in enumerate(push_targets, 1):
-        push_args = git_config_args + ["push", "-v", "--progress"] + extra_args
-        if commit_id:
-            push_args.extend([remote_url, f"{commit_id}:refs/heads/{branch}"])
+        # 暂存区为空时不再整分支一把推：先比对远端，把本地未推送的提交逐段续推。
+        # 这样上一次失败后重跑能从中断的那一段继续，而不是每次重传整个分支的 pack。
+        pending = list_unpushed_commits(git_bin, repo_root, remote_url, branch, git_config_args)
+        if pending is None:
+            push_target(None)
+        elif not pending:
+            logger.info(f"本地与远端 {branch} 已同步，没有需要推送的提交。")
         else:
-            push_args.extend([remote_url, branch])
-        run_network_retry(git_bin, push_args, f"推送第 {index}/{len(push_targets)} 段"
-                          if len(push_targets) > 1 else "推送",
-                          remote_url, branch, retry_count, retry_seconds, is_debug)
+            logger.info(f"检测到 {len(pending)} 个提交尚未推送到 {branch}，逐段续推"
+                        "（每段一次 push，失败后可从中断处继续）")
+            for index, commit_id in enumerate(pending, 1):
+                push_target(commit_id, index, len(pending))
     if EmptyAfterPush:
         with open(repo_root / 'ReadMe.md', 'wb') as f:
             f.write(b'')

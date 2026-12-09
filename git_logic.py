@@ -2,6 +2,9 @@
 import argparse, hashlib, logging, os, platform, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
+import codecs
+
+
 logger = logging.getLogger("GitAutoLFS")
 
 
@@ -115,6 +118,23 @@ def redact_url(value: str) -> str:
     return value
 
 
+URL_WRAP_CHARS = "`\"'"
+
+
+def clean_url_token(token: str) -> str:
+    """去掉复制命令时常见的外层包裹字符（反引号/引号/空白）。
+
+    只有“剥掉之后确实变成合法仓库地址”才返回剥掉后的结果，其余原样返回，
+    避免误伤 --commit-msg 这类本来就需要引号的参数。
+    """
+    if not token:
+        return token
+    stripped = token.strip().strip(URL_WRAP_CHARS)
+    if stripped != token and looks_like_url(stripped):
+        return stripped
+    return token
+
+
 def parse_size_str(val: str) -> int:
     if not val:
         return 104857600
@@ -138,7 +158,7 @@ def parse_size_str(val: str) -> int:
 
 
 def preprocess_args():
-    valid_modes = {"push", "pull", "clone", "config", "init", "list-big", "listbig", "remove-big", "undo"}
+    valid_modes = {"push", "pull", "clone", "config", "init", "list-big", "listbig", "remove-big", "undo", "log"}
     no_ask_aliases = {"--noask", "-noask", "--no-ask", "-y", "-yes"}
     # 取值型选项：后面的那个 token 是值，绝不能再被当成仓库地址改写。
     # 之前的 bug：`--proxy socks5h://127.0.0.1:41080` 的代理值被改写成了
@@ -148,17 +168,17 @@ def preprocess_args():
         "--branch", "-b", "--size", "-s", "--threshold", "--hashes", "--hash",
         "--proxy", "--config", "-c", "--retry", "-retry", "-r",
         "--verbose", "-v", "--connect-timeout", "--low-speed-limit",
-        "--low-speed-time", "--max-commit-size",
+        "--low-speed-time", "--max-commit-size", "--count", "-n",
     }
     raw = sys.argv[1:]
-    url_indices = {i for i, arg in enumerate(raw) if looks_like_url(arg)}
+    url_indices = {i for i, arg in enumerate(raw) if looks_like_url(clean_url_token(arg))}
     new, need_auto_user, missing_value, i = [], False, False, 0
     while i < len(raw):
         arg = raw[i]
         if arg == "--remote":
             new.append(arg)
             if i + 1 < len(raw):
-                new.append(raw[i + 1])
+                new.append(clean_url_token(raw[i + 1]))
                 i += 2
             else:
                 i += 1
@@ -177,7 +197,7 @@ def preprocess_args():
             if i + 1 < len(raw):
                 nxt = raw[i + 1]
                 if (i + 1) in url_indices:
-                    new.extend(["--user", "--remote", nxt])
+                    new.extend(["--user", "--remote", clean_url_token(nxt)])
                     i += 2
                     continue
                 elif nxt in no_ask_aliases:
@@ -204,10 +224,18 @@ def preprocess_args():
             else:
                 i += 1
             continue
-        if looks_like_url(arg):
-            new.extend(["--remote", arg])
+        cleaned = clean_url_token(arg)
+        if looks_like_url(cleaned):
+            new.extend(["--remote", cleaned])
             i += 1
             continue
+        if not cleaned.startswith("-") and "://" in cleaned and not is_valid_remote_url(cleaned):
+            # 这类参数会被 git push 当成 remote/refspec，静默透传只会换来一条与真实
+            # 原因无关的报错（例如地址被反引号包裹 → protocol '`https' is not supported）。
+            logger.critical(f"无法识别的参数，既不是有效的仓库地址，也不是 git 选项: {redact_url(cleaned)}")
+            logger.critical("若这是仓库地址，请去掉首尾的反引号/引号；"
+                            "若要给 git 透传参数，请使用以 - 开头的选项形式。")
+            sys.exit(1)
         new.append(arg)
         i += 1
     if need_auto_user:
@@ -285,7 +313,7 @@ def get_branch_tracking_url(git_bin: str, branch: str, repo_root: Path = None) -
 
 
 def run_shell(git_bin: str, args: list[str], realtime: bool = False, extra_env: dict = None,
-              cwd: Path = None) -> subprocess.CompletedProcess:
+              cwd: Path = None, abort_patterns: list[str] | None = None) -> subprocess.CompletedProcess:
     cmd = [git_bin] + args
     git_exe_path = Path(git_bin).resolve()
     git_bin_dir = git_exe_path.parent
@@ -305,13 +333,41 @@ def run_shell(git_bin: str, args: list[str], realtime: bool = False, extra_env: 
     proc = None
     try:
         if realtime:
-            proc = subprocess.Popen(cmd, env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    text=True, encoding="utf-8", errors="replace", bufsize=1)
+            proc = subprocess.Popen(cmd, env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             output_chunks = []
-            for char in iter(lambda: proc.stdout.read(1), ''):
-                sys.stdout.write(char)
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            recent = ""
+            aborted = False
+            # read1 只取“当前可读”的数据：git 进度用 \r 刷新且每次很短，
+            # 换成 read(4096) 会攒满 4096 字符才返回，看起来像卡死。
+            while True:
+                chunk = proc.stdout.read1(4096)
+                if not chunk:
+                    break
+                text = decoder.decode(chunk)
+                if text:
+                    sys.stdout.write(text)
+                    sys.stdout.flush()
+                    output_chunks.append(text)
+                    if abort_patterns:
+                        # 连接已断但 git 还会继续压缩/写 pack（例如 curl 28 之后仍打印
+                        # Writing objects 好几分钟）。命中关键字立刻杀掉进程树止损。
+                        recent = (recent + text.lower())[-512:]
+                        if any(pattern in recent for pattern in abort_patterns):
+                            logger.warning("⚠️ 检测到连接已失败，终止 git 进程，避免继续向死连接写 pack。")
+                            kill_process_tree(proc.pid, proc)
+                            aborted = True
+                            break
+            if aborted:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                sys.stdout.write(tail)
                 sys.stdout.flush()
-                output_chunks.append(char)
+                output_chunks.append(tail)
             retcode = proc.wait()
             return subprocess.CompletedProcess(cmd, retcode, stdout=''.join(output_chunks), stderr='')
         else:
@@ -453,9 +509,7 @@ def init_lfs(git_bin: str, repo_root: Path = None) -> bool:
 
 
 def remove_stale_index_lock(git_bin: str, repo_root: Path) -> bool:
-    """Remove an abandoned index lock, but never remove one held by Git.
-remove_stale_index_lock 在 Windows 上必然返回 False 暂不修复    
-    """
+    """Remove an abandoned index lock, but never remove one held by Git."""
     result = subprocess.run(
         [git_bin, "rev-parse", "--git-path", "index.lock"],
         cwd=repo_root,
@@ -469,6 +523,27 @@ remove_stale_index_lock 在 Windows 上必然返回 False 暂不修复
         lock_path = repo_root / lock_path
     if not lock_path.exists():
         return True
+
+    if sys.platform == "win32":
+        # Windows 没有 fuser/lsof：用 tasklist 判断是否有 git 进程。
+        # 有 git 在跑就明确提示“并发执行”，没有则按中断遗留的锁清理。
+        try:
+            tasklist = subprocess.run(["tasklist", "/FI", "IMAGENAME eq git.exe", "/NH"],
+                                      capture_output=True, text=True, errors="replace")
+            has_git = "git.exe" in (tasklist.stdout or "").lower()
+        except OSError:
+            has_git = True
+        if has_git:
+            logger.error(f"检测到 git.exe 正在运行，索引锁可能被其他进程占用，"
+                         f"请等待其结束后重试: {lock_path}")
+            return False
+        try:
+            lock_path.unlink()
+            logger.warning(f"已清理中断后遗留的 Git 索引锁: {lock_path}")
+            return True
+        except OSError as exc:
+            logger.error(f"无法清理 Git 索引锁 {lock_path}: {exc}")
+            return False
 
     fuser = shutil.which("fuser")
     lsof = shutil.which("lsof")
@@ -718,6 +793,13 @@ def clean_and_apply_lfs(git_bin: str, repo_root: Path, large_patterns: set[str])
         with open(attr_path, "w", encoding="utf-8") as f:
             f.write("\n".join(all_rules) + "\n")
     logger.info(f".gitattributes 更新完成，LFS追踪总数: {len(lfs_lines)}")
+import json
+import re
+from urllib.error import HTTPError
+from urllib.parse import unquote, urlunparse
+from urllib.request import ProxyHandler, Request, build_opener
+
+
 # =====================================================================
 # 网络重试相关关键字（run_network_retry 
 # =====================================================================
@@ -750,6 +832,23 @@ RETRY_AUTH_KEYWORDS = [
     "permission to ",
     "permission denied (publickey)",
 ]
+# 传输层已经断掉的证据：请求根本没到远端业务层。此时 git 常在握手/连接被重置后
+# 顺手擦掉凭据并补一句 fatal: Authentication failed，那句认证报错只是误导性结论，
+# 不能据此放弃重试（真实事故：TLS 握手被重置，-r 999 第 1 次就退出）。
+RETRY_TRANSPORT_KEYWORDS = [
+    "connection was reset",
+    "recv failure",
+    "failed to receive handshake",
+    "ssl/tls connection failed",
+    "schannel",
+    "empty reply from server",
+    "could not connect to server",
+    "the remote end hung up unexpectedly",
+    "unexpected disconnect while reading sideband packet",
+    "failed to connect to",
+    "connection timed out",
+    "connected host has failed to respond",
+]
 RETRY_LARGE_FILE_KEYWORDS = [
     "gh001: large files detected",
     "exceeds github's file size limit",
@@ -759,6 +858,16 @@ NON_RETRYABLE_PUSH_PREFIXES = [
     "error: rpc failed; http 500",
     "remote: fatal: pack exceeds maximum allowed size",
     "fatal: pack exceeds maximum allowed size",
+]
+
+# 连接已断的明确信号：git 收到后仍会继续压缩/写 pack 几分钟，命中即终止进程止损。
+NETWORK_ABORT_PATTERNS = [
+    "rpc failed; curl 28",
+    "rpc failed; curl 7",
+    "could not connect to server",
+    "rpc failed; http 408",
+    "the remote end hung up unexpectedly",
+    "unexpected disconnect while reading sideband packet",
 ]
 
 def run_network_retry(git_bin: str, cmd_args: list[str], operation: str, remote_url: str,
@@ -792,11 +901,15 @@ def run_network_retry(git_bin: str, cmd_args: list[str], operation: str, remote_
 
         extra_env = dict(base_env) if base_env else {}
         if is_debug or attempt > 1:
+            # 需要 HTTP 连接详情时用 GIT_CURL_VERBOSE；push 已通过
+            # "-c lfs.contenttype=false" 让 LFS 对象按 application/octet-stream 上传，
+            # 因此 git-lfs 只打印请求/响应头，不会再把文本文件正文打进控制台。
             extra_env.update({"GIT_CURL_VERBOSE": "1", "GIT_TRACE": "1"})
             if attempt > 1:
                 logger.info("🔍 启用详细连接日志")
         try:
-            result = run_shell(git_bin, cmd_args, realtime=True, extra_env=extra_env, cwd=cwd)
+            result = run_shell(git_bin, cmd_args, realtime=True, extra_env=extra_env, cwd=cwd,
+                               abort_patterns=NETWORK_ABORT_PATTERNS)
             if result.returncode == 0:
                 return result
             output = (result.stdout or "").lower()
@@ -814,6 +927,13 @@ def run_network_retry(git_bin: str, cmd_args: list[str], operation: str, remote_
                 sys.exit(1)
 
             output_lines = [line.strip() for line in diagnostic_output.splitlines()]
+            # HTTP 408 是服务端接收超时，可能是链路/代理瞬时中断，按网络错误重试；
+            # 但同一大包反复超时也常见，所以给出拆包/换网络提示。
+            if any(line.startswith("error: rpc failed; http 408")
+                   or "requested url returned error: 408" in line
+                   for line in output_lines):
+                logger.warning("本次推送收到 HTTP 408（服务端接收超时），按网络错误重试；"
+                               "若反复出现，请减小 --max-commit-size 或更换网络/代理。")
             if any(line.startswith(prefix)
                    for line in output_lines for prefix in NON_RETRYABLE_PUSH_PREFIXES):
                 logger.error(f"❌ {operation}遇到 HTTP 500 或 pack 大小限制，停止自动重试。")
@@ -821,11 +941,26 @@ def run_network_retry(git_bin: str, cmd_args: list[str], operation: str, remote_
                              "需要把缺失的提交历史拆成更小批次推送；重复发送同一 pack 不会解决问题。")
                 sys.exit(1)
 
-            # 2) 网络 vs 认证：只有“网络错误且非认证错误”才重试
+            # 2) 网络 vs 认证：先看传输层是否已经断了。
+            #    - 有传输层证据：一律按网络错误重试，即使输出里还有
+            #      "fatal: Authentication failed"（握手失败后 git 的误导性结论）；
+            #    - 无传输层证据但命中认证关键词：立即失败，重试没有意义。
+            is_transport = any(keyword in diagnostic_output for keyword in RETRY_TRANSPORT_KEYWORDS)
             is_net = any(keyword in diagnostic_output for keyword in RETRY_NET_KEYWORDS)
             is_auth = any(keyword in diagnostic_output for keyword in RETRY_AUTH_KEYWORDS)
-            if is_net and not is_auth:
-                logger.warning(f"⚠️ 网络错误，稍后重试 (返回码: {result.returncode})")
+            # 注意这里只排除传输层证据：真正的 401/403 同样带 "fatal: unable to access"，
+            # 那个关键词属于网络列表，不能据此把认证失败也拿去重试。
+            if is_auth and not is_transport:
+                logger.error(f"❌ {operation}失败 (返回码: {result.returncode})")
+                logger.error("认证被远程拒绝：请检查远程地址里的 token 是否有效/过期，"
+                             "以及该账号对目标仓库是否有写入权限。")
+                sys.exit(1)
+            if is_transport or is_net:
+                if is_auth:
+                    logger.warning(f"⚠️ 网络错误，稍后重试 (返回码: {result.returncode})；"
+                                   "输出里的 Authentication failed 多为握手失败后的误导性结论")
+                else:
+                    logger.warning(f"⚠️ 网络错误，稍后重试 (返回码: {result.returncode})")
             else:
                 logger.error(f"❌ {operation}失败 (返回码: {result.returncode})")
                 sys.exit(1)
@@ -1075,7 +1210,8 @@ def git_clone(git_bin: str, branch: str, remote_url: str, extra_args: list[str],
         lfs_env["GIT_LFS_FORCE_PROGRESS"] = "1"
     lfs_args = ["lfs", "pull"]
     if logger.getEffectiveLevel() <= logging.DEBUG:
-        lfs_env.update({"GIT_CURL_VERBOSE": "1", "GIT_TRACE": "1", "GIT_TRANSFER_TRACE": "1"})
+        # 不用 GIT_CURL_VERBOSE：git-lfs 会把下载到的 LFS 对象正文打进日志。
+        lfs_env.update({"GIT_TRACE": "1", "GIT_TRANSFER_TRACE": "1"})
     if run_shell(git_bin, git_config_args + lfs_args, realtime=show_lfs_progress,
                  extra_env=lfs_env, cwd=destination).returncode != 0:
         logger.error("Git LFS 大文件恢复失败！")
@@ -1097,11 +1233,175 @@ def git_pull(git_bin: str, branch: str, extra_args: list[str], remote_url: str =
     logger.info("===== 开始执行 git lfs pull =====")
     lfs_env = {}
     if logger.getEffectiveLevel() <= logging.DEBUG:
-        lfs_env.update({"GIT_CURL_VERBOSE": "1", "GIT_TRACE": "1", "GIT_TRANSFER_TRACE": "1"})
+        # 不用 GIT_CURL_VERBOSE：git-lfs 会把下载到的 LFS 对象正文打进日志。
+        lfs_env.update({"GIT_TRACE": "1", "GIT_TRANSFER_TRACE": "1"})
     if run_shell(git_bin, git_config_args + ["lfs", "pull"], realtime=True,
                  extra_env=lfs_env, cwd=repo_root).returncode != 0:
         logger.error("git lfs pull 执行失败：当前 git 未安装 Git LFS 或拉取 LFS 对象出错。"
                      "代码本身已成功拉取，如不依赖 LFS 内容可忽略此项。")
+
+
+# =====================================================================
+# GitHub 仓库自动创建：远程地址里带 ghp token 时默认启用（--no-create-repo
+# 可关闭），远端仓库不存在就调 GitHub API 建好，让一次命令完成 init + 建库 + push。
+# =====================================================================
+GITHUB_TOKEN_PREFIXES = ("ghp_", "github_pat_")
+
+
+def github_credentials(remote_url: str) -> tuple[str, str] | None:
+    """从 HTTPS 远程地址取出 GitHub token：密码位优先，其次用户名位。
+
+    返回 (用户名, token)；不是 http(s) 地址或没有 ghp token 时返回 None。
+    """
+    try:
+        parsed = urlparse(remote_url)
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https"):
+        return None
+    username = unquote(parsed.username or "")
+    password = unquote(parsed.password or "")
+    if password.startswith(GITHUB_TOKEN_PREFIXES):
+        return username, password
+    if username.startswith(GITHUB_TOKEN_PREFIXES):
+        return "", username
+    return None
+
+
+def github_api_request(api_url: str, token: str, method: str = "GET",
+                       payload: dict | None = None, timeout: int = 45,
+                       proxy: str = "") -> tuple[int, str]:
+    """最小 GitHub API 客户端：返回 (状态码, 响应体)；网络异常返回 (0, 原因)。"""
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"token {token}",
+        "User-Agent": "git.bat",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = Request(api_url, data=data, headers=headers, method=method)
+    opener = build_opener()
+    if proxy and proxy.startswith(("http://", "https://")):
+        opener = build_opener(ProxyHandler({"http": proxy, "https": proxy}))
+    elif proxy:
+        # urllib 不支持 socks，直连失败也只影响自动创建这一个附加能力。
+        logger.warning(f"GitHub API 不支持代理协议 {proxy.split('://', 1)[0]}://，本次直连。")
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            return response.status, response.read(1024 * 1024).decode("utf-8", "replace")
+    except HTTPError as error:
+        return error.code, error.read(1024 * 1024).decode("utf-8", "replace")
+    except (OSError, TimeoutError) as error:
+        logger.warning(f"GitHub API 请求失败: {error!r}")
+        return 0, str(error)
+
+
+def github_login(api_base: str, token: str, timeout: int, proxy: str) -> str:
+    """取 token 对应的登录名；失败返回空串。"""
+    status, body = github_api_request(f"{api_base}/user", token, timeout=timeout, proxy=proxy)
+    if status != 200:
+        if status == 401:
+            logger.error("GitHub token 无效或已过期，无法自动创建仓库。")
+        return ""
+    try:
+        return json.loads(body).get("login") or ""
+    except (ValueError, AttributeError):
+        return ""
+
+
+def sanitize_repo_name(name: str) -> str:
+    """把项目文件夹名变成 GitHub 合法仓库名（只保留字母/数字/._-）。"""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", name.strip()).strip("-._")
+    return cleaned[:100]
+
+
+def ensure_github_repository(remote_url: str, proxy: str = "", timeout: int = 45,
+                             fallback_name: str = "") -> str | None:
+    """远端仓库不存在时用 URL 中的 GitHub token 自动创建。
+
+    返回最终使用的远程地址（只有 owner 或只有仓库名的地址会补全成 owner/repo.git）；
+    不是 GitHub 地址或 URL 中没有 token 时原样返回，不阻塞正常推送；
+    明确判定无法创建时返回 None，由调用方终止。
+
+    fallback_name 是项目文件夹名：URL 只给到 github.com/<owner>/ 时，
+    用它作为仓库名（非法字符会替换成 -）。
+    """
+    credentials = github_credentials(remote_url)
+    if credentials is None:
+        logger.info("远程地址中未发现 GitHub token（ghp_/github_pat_），跳过自动创建仓库。")
+        return remote_url
+    username, token = credentials
+    try:
+        parsed = urlparse(remote_url)
+    except ValueError:
+        logger.error(f"远程地址无法解析: {redact_url(remote_url)}")
+        return None
+    host = (parsed.hostname or "").lower()
+    api_base = ("https://api.github.com" if host in ("github.com", "www.github.com")
+                else f"https://{host}/api/v3")
+    parts = [part for part in parsed.path.strip("/").split("/") if part]
+    login = ""
+    if len(parts) <= 1:
+        # github.com/ 或 github.com/<owner>/：仓库名取项目文件夹名。
+        login = github_login(api_base, token, timeout, proxy)
+        owner = login or username
+        repository = ""
+        if parts:
+            segment = parts[0].removesuffix(".git")
+            # 单段路径既可能是仓库名，也可能是 owner：与登录名/URL 用户名相同就是 owner。
+            if segment.lower() not in {name.lower() for name in (login, username) if name}:
+                owner, repository = (login or username), segment
+            elif not fallback_name:
+                logger.error(f"远程地址只给到账号 {segment}，且项目文件夹名为空，无法确定仓库名。")
+                return None
+        elif not fallback_name:
+            logger.error("远程地址缺少仓库名，且项目文件夹名为空，无法自动创建仓库。")
+            return None
+        if not owner:
+            logger.error("无法从 GitHub token 或 URL 中确定账号，无法自动创建仓库。")
+            return None
+        if not repository:
+            repository = sanitize_repo_name(fallback_name)
+            if not repository:
+                logger.error(f"项目文件夹名无法转换成合法仓库名: {fallback_name!r}")
+                return None
+            if repository != fallback_name:
+                logger.warning(f"文件夹名 {fallback_name!r} 含 GitHub 不允许的字符，仓库名使用 {repository!r}")
+        remote_url = urlunparse(parsed._replace(path=f"/{owner}/{repository}.git"))
+        logger.info(f"远程地址补全为: {owner}/{repository}.git")
+    else:
+        owner, repository = parts[0], parts[1].removesuffix(".git")
+
+    status, body = github_api_request(f"{api_base}/repos/{owner}/{repository}", token,
+                                      timeout=timeout, proxy=proxy)
+    if status == 200:
+        logger.info(f"远程仓库已存在: {owner}/{repository}")
+        return remote_url
+    if status != 404:
+        if status == 401:
+            logger.error("GitHub token 无效或已过期，无法自动创建仓库。")
+            return None
+        logger.warning(f"查询 GitHub 仓库失败 (HTTP {status})，继续尝试推送: {body[:200]}")
+        return remote_url
+
+    if not login:
+        login = github_login(api_base, token, timeout, proxy)
+    create_url = (f"{api_base}/user/repos"
+                  if login and owner.lower() == login.lower()
+                  else f"{api_base}/orgs/{owner}/repos")
+    status, body = github_api_request(create_url, token, "POST",
+                                      {"name": repository, "private": False},
+                                      timeout=timeout, proxy=proxy)
+    if status in (200, 201):
+        logger.info(f"✅ 已自动创建 GitHub 仓库: {owner}/{repository}")
+        return remote_url
+    logger.error(f"自动创建 GitHub 仓库 {owner}/{repository} 失败 (HTTP {status}): {body[:300]}")
+    if status == 404:
+        logger.error("目标账号可能不是 token 所属用户，也不是可写组织；请确认 owner 名称。")
+    return None
 def extract_remote_user_from_url(remote_url: str) -> str | None:
     if not remote_url:
         return None
@@ -1183,6 +1483,10 @@ def apply_git_user_config(git_bin: str, remote_url: str, user_arg: str,
         run_shell(git_bin, ["config", "user.name", target_name], cwd=repo_root)
         run_shell(git_bin, ["config", "user.email", target_email], cwd=repo_root)
         logger.info(f"✅ 应用本次 Commit 配置: user.name={target_name}, user.email={target_email}")
+import queue
+import threading
+
+
 def get_staged_blob_sizes(git_bin: str, repo_root: Path) -> list[tuple[str, int]]:
     """Return staged paths and their indexed blob sizes without reading worktree files."""
     staged_result = subprocess.run(
@@ -1243,8 +1547,13 @@ def get_staged_blob_sizes(git_bin: str, repo_root: Path) -> list[tuple[str, int]
 
 
 def commit_staged_changes(git_bin: str, repo_root: Path, commit_msg: str,
-                          max_commit_bytes: int) -> list[str] | None:
-    """Commit staged files in bounded batches when a single commit is too large."""
+                          max_commit_bytes: int,
+                          on_commit=None) -> list[str] | None:
+    """Commit staged files in bounded batches when a single commit is too large.
+
+    on_commit(commit_id, index, total) 在每段提交完成后立刻回调，用于“提交一段、推送一段”，
+    避免全部提交做完才开始上传。
+    """
     staged = get_staged_blob_sizes(git_bin, repo_root)
     if not staged:
         return None
@@ -1254,7 +1563,12 @@ def commit_staged_changes(git_bin: str, repo_root: Path, commit_msg: str,
             return None
         result = subprocess.run([git_bin, "rev-parse", "HEAD"], cwd=repo_root,
                                 capture_output=True, text=True)
-        return [result.stdout.strip()] if result.returncode == 0 else None
+        if result.returncode != 0:
+            return None
+        commit_id = result.stdout.strip()
+        if on_commit is not None:
+            on_commit(commit_id, 1, 1)
+        return [commit_id]
 
     batches = []
     current, current_size = [], 0
@@ -1307,7 +1621,72 @@ def commit_staged_changes(git_bin: str, repo_root: Path, commit_msg: str,
             return None
         committed_ids.append(commit_result.stdout.strip())
         logger.info(f"✅ 已提交第 {index}/{len(batches)} 段，文件数: {len(batch)}")
+        if on_commit is not None:
+            on_commit(committed_ids[-1], index, len(batches))
     return committed_ids
+
+
+def remote_branch_sha(git_bin: str, remote_url: str, branch: str,
+                      config_args: list[str], timeout: int = 90) -> tuple[bool, str | None]:
+    """查询远端分支当前指向，返回 (查询是否成功, sha)。
+
+    这是“边缘能力”：查不到就返回 False，由调用方退回整分支推送，绝不阻塞主流程。
+    GIT_TERMINAL_PROMPT=0 + stdin=DEVNULL 防止凭据过期时 ls-remote 交互式卡死。
+    """
+    try:
+        result = subprocess.run(
+            [git_bin] + config_args + ["ls-remote", "--heads", remote_url, f"refs/heads/{branch}"],
+            capture_output=True, text=True, timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False, None
+    if result.returncode != 0:
+        return False, None
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] == f"refs/heads/{branch}":
+            return True, parts[0]
+    return True, None
+
+
+def list_unpushed_commits(git_bin: str, repo_root: Path, remote_url: str, branch: str,
+                          config_args: list[str]) -> list[str] | None:
+    """按“父先子后”列出远端分支上还没有的本地提交。
+
+    返回 None 表示无法安全逐段续推（远端查询失败 / 远端还没有该分支 /
+    远端提交本地不存在 / 历史已分叉），调用方应退回整分支推送；
+    返回空列表表示本地与远端已同步。
+    """
+    ok, remote_sha = remote_branch_sha(git_bin, remote_url, branch, config_args)
+    if not ok:
+        logger.warning("无法查询远端分支状态，本次按整分支推送。")
+        return None
+    if remote_sha is None:
+        logger.info(f"远端还没有 {branch} 分支，本次按整分支推送。")
+        return None
+
+    head = subprocess.run([git_bin, "rev-parse", "--verify", "HEAD"], cwd=repo_root,
+                          capture_output=True, text=True)
+    if head.returncode != 0 or not head.stdout.strip():
+        return None
+    if head.stdout.strip() == remote_sha:
+        return []
+
+    # 远端提交必须是本地 HEAD 的祖先，才谈得上“从断点往上续推”。
+    ancestor = subprocess.run([git_bin, "merge-base", "--is-ancestor", remote_sha, "HEAD"],
+                              cwd=repo_root, capture_output=True, text=True)
+    if ancestor.returncode != 0:
+        logger.warning(f"远端 {branch}({remote_sha[:7]}) 不是本地历史的祖先"
+                       "（历史已分叉或本地缺少该提交），无法逐段续推，本次按整分支推送。")
+        return None
+
+    rev = subprocess.run([git_bin, "rev-list", "--reverse", "--topo-order", f"{remote_sha}..HEAD"],
+                         cwd=repo_root, capture_output=True, text=True)
+    if rev.returncode != 0:
+        return None
+    return [line.strip() for line in rev.stdout.splitlines() if line.strip()]
 
 
 def git_push(git_bin: str, branch: str, repo_root: Path, extra_args: list[str],
@@ -1373,6 +1752,52 @@ def git_push(git_bin: str, branch: str, repo_root: Path, extra_args: list[str],
                 max_file = rel.replace("\\", "/")
         commit_msg = (f"[{max_file} {max_size}B] {stime()} {__file__[-20:]} auto"
                       if max_file else f" auto {stime()}")
+    is_debug = logger.getEffectiveLevel() <= logging.DEBUG
+    # 注入 HTTP 超时配置（临时生效，不修改全局配置）；用户透传的 -c 放后面，
+    # 同一个 key 以用户显式设置（--proxy / --config）为准。
+    git_config_args = [
+        "-c", f"http.connectTimeout={connect_timeout}",
+        "-c", f"http.lowSpeedLimit={low_speed_limit}",
+        "-c", f"http.lowSpeedTime={low_speed_time}",
+        # LFS 上传统一按二进制发送：不做 Content-Type 嗅探（否则文本文件会被识别为
+        # text/plain，GIT_CURL_VERBOSE 下 git-lfs 会把文件正文整段打印到控制台）。
+        "-c", "lfs.contenttype=false"
+    ] + list(network_config or [])
+
+    def push_target(commit_id: str | None, index: int = 1, total: int = 1) -> None:
+        push_args = git_config_args + ["push", "-v", "--progress"] + extra_args
+        if commit_id:
+            push_args.extend([remote_url, f"{commit_id}:refs/heads/{branch}"])
+        else:
+            push_args.extend([remote_url, branch])
+        run_network_retry(git_bin, push_args,
+                          f"推送第 {index}/{total} 段" if total > 1 else "推送",
+                          remote_url, branch, retry_count, retry_seconds, is_debug)
+
+    # 本地提交与网络传输并行：提交线程每完成一段就入队，后台推送线程按顺序逐段串行上传。
+    push_queue: "queue.Queue" = queue.Queue()
+    push_errors: list = []
+
+    def push_worker() -> None:
+        while True:
+            item = push_queue.get()
+            if item is None:
+                break
+            commit_id, index, total = item
+            try:
+                push_target(commit_id, index, total)
+            except SystemExit as exc:
+                push_errors.append(exc.code if isinstance(exc.code, int) else 1)
+                break
+            except BaseException as exc:
+                push_errors.append(exc)
+                break
+
+    def enqueue_commit(commit_id: str, index: int, total: int) -> None:
+        push_queue.put((commit_id, index, total))
+
+    worker = threading.Thread(target=push_worker, name="push-worker", daemon=True)
+
     commit_ids = []
     if changed_files:
         logger.info(f"变更文件: {len(changed_files)} 个" + (
@@ -1382,33 +1807,36 @@ def git_push(git_bin: str, branch: str, repo_root: Path, extra_args: list[str],
                 with open(repo_root / "ReadMe.md", 'rb') as fh:
                     if b'#EmptyAfterPush' in fh.read():
                         EmptyAfterPush = True
-        commit_ids = commit_staged_changes(git_bin, repo_root, commit_msg, max_commit_bytes)
+        worker.start()
+        try:
+            commit_ids = commit_staged_changes(git_bin, repo_root, commit_msg, max_commit_bytes,
+                                               on_commit=enqueue_commit)
+        finally:
+            push_queue.put(None)
+            worker.join()
+        if push_errors:
+            error = push_errors[0]
+            if isinstance(error, int):
+                sys.exit(error)
+            raise error
         if not commit_ids:
             logger.error("git commit 失败。")
             logger.error("请查看上方 Git 输出；可执行 git status 和 git diff --cached 进一步确认暂存内容。")
             sys.exit(1)
     else:
         logger.info("暂存区为空")
-
-    is_debug = logger.getEffectiveLevel() <= logging.DEBUG
-    # 注入 HTTP 超时配置（临时生效，不修改全局配置）；用户透传的 -c 放后面，
-    # 同一个 key 以用户显式设置（--proxy / --config）为准。
-    git_config_args = [
-        "-c", f"http.connectTimeout={connect_timeout}",
-        "-c", f"http.lowSpeedLimit={low_speed_limit}",
-        "-c", f"http.lowSpeedTime={low_speed_time}"
-    ] + list(network_config or [])
-
-    push_targets = commit_ids or [None]
-    for index, commit_id in enumerate(push_targets, 1):
-        push_args = git_config_args + ["push", "-v", "--progress"] + extra_args
-        if commit_id:
-            push_args.extend([remote_url, f"{commit_id}:refs/heads/{branch}"])
+        # 暂存区为空时不再整分支一把推：先比对远端，把本地未推送的提交逐段续推。
+        # 这样上一次失败后重跑能从中断的那一段继续，而不是每次重传整个分支的 pack。
+        pending = list_unpushed_commits(git_bin, repo_root, remote_url, branch, git_config_args)
+        if pending is None:
+            push_target(None)
+        elif not pending:
+            logger.info(f"本地与远端 {branch} 已同步，没有需要推送的提交。")
         else:
-            push_args.extend([remote_url, branch])
-        run_network_retry(git_bin, push_args, f"推送第 {index}/{len(push_targets)} 段"
-                          if len(push_targets) > 1 else "推送",
-                          remote_url, branch, retry_count, retry_seconds, is_debug)
+            logger.info(f"检测到 {len(pending)} 个提交尚未推送到 {branch}，逐段续推"
+                        "（每段一次 push，失败后可从中断处继续）")
+            for index, commit_id in enumerate(pending, 1):
+                push_target(commit_id, index, len(pending))
     if EmptyAfterPush:
         with open(repo_root / 'ReadMe.md', 'wb') as f:
             f.write(b'')
@@ -1553,7 +1981,7 @@ def main():
     sys.argv = preprocess_args()
     default_git = os.environ.get("GIT_PATH", "git")
     configured_branch = os.environ.get("BRANCH") or 'main'
-    parser = argparse.ArgumentParser(description="Git Auto LFS Tool")
+    parser = argparse.ArgumentParser(description="Git Auto LFS Tool", allow_abbrev=False)
     parser.add_argument("--git", default=default_git, help="git 可执行文件路径")
     parser.add_argument("--repo-path", "--repo", "--path", "-path", "-p", dest="repo_path", default=".",
                         help="指定 Git 仓库路径，默认使用当前目录")
@@ -1568,6 +1996,12 @@ def main():
                         help="非交互模式：自动确认初始化并跳过用户配置询问")
     parser.add_argument("--retry", "-retry", "-r", type=parse_retry_count, default="auto",
                         help="Push/Pull 失败重试次数（默认 auto：google.com 可直连按海外 3 次，不可直连按国内 99 次）")
+    parser.add_argument("--create-repo", "--create", "-create", dest="create_repo", action="store_true",
+                        default=None,
+                        help="强制启用 GitHub 仓库自动创建（默认：远程地址带 ghp_/github_pat_ token 时自动启用）")
+    parser.add_argument("--no-create-repo", "--no-create", "-no-create", dest="create_repo",
+                        action="store_false",
+                        help="关闭 GitHub 仓库自动创建：仓库不存在时按普通推送失败处理")
     parser.add_argument("--verbose", "-v", type=int, default=2,
                         help="日志级别: 0=Error, 1=Warn, 2=Info, 3=Debug")
     # 新增网络超时相关参数
@@ -1586,14 +2020,18 @@ def main():
                         metavar="KEY=VALUE",
                         help="透传任意 git 配置给本次 push/pull/clone（可重复），"
                              "如 -c http.connectTimeout=45；等价于 git -c KEY=VALUE ...")
+    parser.add_argument("--count", "-n", type=int, default=5,
+                        help="log 模式显示的提交条数（默认 5）")
     parser.add_argument("mode", nargs="?", default="push",
-                        choices=["push", "pull", "clone", "config", "init", "list-big", "listbig", "remove-big", "undo"])
+                        choices=["push", "pull", "clone", "config", "init", "list-big", "listbig", "remove-big", "undo", "log"])
     args, extra = parser.parse_known_args()
 
     setup_logging(args.verbose)
     network_config = build_network_config(args.proxy, args.git_config)
     verify_generated_freshness()
-    args.retry = resolve_retry_count(args.retry)
+    # 只有真正走网络的模式才需要探测 google 连通性；log/init/undo 等别白等 5 秒。
+    if args.mode in ("push", "pull", "clone", "remove-big"):
+        args.retry = resolve_retry_count(args.retry)
     git_exe = find_git(args.git)
     repo_root = Path(args.repo_path).expanduser().resolve()
     if not repo_root.is_dir():
@@ -1602,8 +2040,10 @@ def main():
     os.chdir(repo_root)
     if args.mode == "push" and not is_git_repository(git_exe, repo_root):
         logger.warning("当前目录尚未初始化 Git 仓库。")
-        choice = "yes" if args.no_ask else ""
-        if not args.no_ask:
+        # 自动建库依赖显式 URL 里的 token；此时 init 也一并自动确认，避免中途还要回车。
+        auto_create_repo = args.create_repo is not False and bool(github_credentials(args.remote or ""))
+        choice = "yes" if (args.no_ask or auto_create_repo) else ""
+        if not args.no_ask and not auto_create_repo:
             try:
                 choice = input("是否执行 git init 初始化当前目录？[Y/n]: ").strip().lower()
             except KeyboardInterrupt:
@@ -1614,6 +2054,9 @@ def main():
         if run_shell(git_exe, ["init"], cwd=repo_root).returncode != 0:
             logger.error("git init 失败")
             sys.exit(1)
+    if args.mode == "log" and not is_git_repository(git_exe, repo_root):
+        logger.critical(f"当前目录不是 Git 仓库，无法查看历史: {repo_root}")
+        sys.exit(1)
     if not args.branch and args.mode in ("push", "pull"):
         args.branch = get_current_branch(git_exe, repo_root) or "main"
     remote_url = (args.remote or get_origin_url(git_exe, repo_root)
@@ -1634,13 +2077,24 @@ def main():
         if url_branch and not explicit_branch:
             args.branch = url_branch
             clone_branch = url_branch
-    if not remote_url and args.mode not in ("list-big", "listbig", "remove-big", "undo"):
+    if not remote_url and args.mode not in ("list-big", "listbig", "remove-big", "undo", "log"):
         logger.critical("未提供远程仓库地址，且未找到 origin/tracking 配置。")
         sys.exit(1)
+    if args.create_repo is not False and remote_url and args.mode in ("push", "init"):
+        # 默认：URL 里有 GitHub token 就自动建库（可用 --no-create-repo 关闭）；
+        # --create-repo 即使没有 token 也强制执行一次（内部会跳过并给出提示）。
+        if args.create_repo or github_credentials(remote_url):
+            ensured_url = ensure_github_repository(remote_url, proxy=args.proxy,
+                                                   timeout=args.connect_timeout,
+                                                   fallback_name=repo_root.name)
+            if ensured_url is None:
+                logger.critical("自动创建远程仓库失败，已终止。")
+                sys.exit(1)
+            remote_url = ensured_url
     threshold_bytes = args.threshold if args.threshold > 0 else parse_size_str(args.size)
     logger.info(f"仓库路径: {repo_root.absolute()}")
     logger.info(f"Git程序: {git_exe}")
-    if args.mode != "init":
+    if args.mode not in ("init", "log"):
         logger.info(f"文件限制: {threshold_bytes / 1024 / 1024:.2f} MB ({threshold_bytes} 字节)")
     if remote_url:
         logger.info(f"远程地址: {redact_url(remote_url)}")
@@ -1650,6 +2104,25 @@ def main():
         logger.info(f"透传 git 配置: {' '.join(redact_url(item) for item in network_config)}")
 
     try:
+        if args.mode == "log":
+            if args.count < 1:
+                logger.critical(f"-n/--count 必须是正整数: {args.count}")
+                sys.exit(1)
+            logger.info(f"===== 最近 {args.count} 次提交 =====")
+            # %s 后接 %n%n：git 在条目之间还会补一个换行，最终每条之间空两行，
+            # 长 subject 自动折行后也不会糊成一片。
+            result = run_shell(
+                git_exe,
+                ["--no-pager", "log", "-n", str(args.count), "--date=short",
+                 "--pretty=format:%h | %ad | %an | %s%n%n"] + extra,
+                realtime=True, cwd=repo_root,
+            )
+            print()
+            if result.returncode != 0:
+                logger.error("git log 执行失败")
+                sys.exit(1)
+            logger.info("✅ 历史查询结束！")
+            return
         if args.mode == "config":
             logger.info("===== 根据远程 URL 配置当前仓库用户 =====")
             apply_git_user_config(git_exe, remote_url, "AUTO", args.no_ask, repo_root)
@@ -1724,7 +2197,7 @@ def main():
     except KeyboardInterrupt:
         logger.warning("\n[CANCEL] 用户手动终止。")
         sys.exit(130)
-GENERATED_SOURCE_STAMP = "a26e968866d9f1a22929bfd09a7875126957696ae1a0f3d4a54a4d83d31d21c7"
+GENERATED_SOURCE_STAMP = "0d3a75f702d463ad3a4765c101f3d85167d63da40e41aa53e720753891b081a8"
 GENERATED_SOURCE_FILES = ('shared.py', 'core.py', 'lfs.py', 'network.py', 'identity.py', 'commit.py', 'history.py', 'cli.py', 'generate_single_file.py')
 if __name__ == "__main__":
     main()

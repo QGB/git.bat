@@ -1,3 +1,5 @@
+import codecs
+
 from .shared import Path, hashlib, logging, os, shutil, subprocess, sys, time, urlparse, urlunparse
 
 logger = logging.getLogger("GitAutoLFS")
@@ -113,6 +115,23 @@ def redact_url(value: str) -> str:
     return value
 
 
+URL_WRAP_CHARS = "`\"'"
+
+
+def clean_url_token(token: str) -> str:
+    """去掉复制命令时常见的外层包裹字符（反引号/引号/空白）。
+
+    只有“剥掉之后确实变成合法仓库地址”才返回剥掉后的结果，其余原样返回，
+    避免误伤 --commit-msg 这类本来就需要引号的参数。
+    """
+    if not token:
+        return token
+    stripped = token.strip().strip(URL_WRAP_CHARS)
+    if stripped != token and looks_like_url(stripped):
+        return stripped
+    return token
+
+
 def parse_size_str(val: str) -> int:
     if not val:
         return 104857600
@@ -136,7 +155,7 @@ def parse_size_str(val: str) -> int:
 
 
 def preprocess_args():
-    valid_modes = {"push", "pull", "clone", "config", "init", "list-big", "listbig", "remove-big", "undo"}
+    valid_modes = {"push", "pull", "clone", "config", "init", "list-big", "listbig", "remove-big", "undo", "log"}
     no_ask_aliases = {"--noask", "-noask", "--no-ask", "-y", "-yes"}
     # 取值型选项：后面的那个 token 是值，绝不能再被当成仓库地址改写。
     # 之前的 bug：`--proxy socks5h://127.0.0.1:41080` 的代理值被改写成了
@@ -146,17 +165,17 @@ def preprocess_args():
         "--branch", "-b", "--size", "-s", "--threshold", "--hashes", "--hash",
         "--proxy", "--config", "-c", "--retry", "-retry", "-r",
         "--verbose", "-v", "--connect-timeout", "--low-speed-limit",
-        "--low-speed-time", "--max-commit-size",
+        "--low-speed-time", "--max-commit-size", "--count", "-n",
     }
     raw = sys.argv[1:]
-    url_indices = {i for i, arg in enumerate(raw) if looks_like_url(arg)}
+    url_indices = {i for i, arg in enumerate(raw) if looks_like_url(clean_url_token(arg))}
     new, need_auto_user, missing_value, i = [], False, False, 0
     while i < len(raw):
         arg = raw[i]
         if arg == "--remote":
             new.append(arg)
             if i + 1 < len(raw):
-                new.append(raw[i + 1])
+                new.append(clean_url_token(raw[i + 1]))
                 i += 2
             else:
                 i += 1
@@ -175,7 +194,7 @@ def preprocess_args():
             if i + 1 < len(raw):
                 nxt = raw[i + 1]
                 if (i + 1) in url_indices:
-                    new.extend(["--user", "--remote", nxt])
+                    new.extend(["--user", "--remote", clean_url_token(nxt)])
                     i += 2
                     continue
                 elif nxt in no_ask_aliases:
@@ -202,10 +221,18 @@ def preprocess_args():
             else:
                 i += 1
             continue
-        if looks_like_url(arg):
-            new.extend(["--remote", arg])
+        cleaned = clean_url_token(arg)
+        if looks_like_url(cleaned):
+            new.extend(["--remote", cleaned])
             i += 1
             continue
+        if not cleaned.startswith("-") and "://" in cleaned and not is_valid_remote_url(cleaned):
+            # 这类参数会被 git push 当成 remote/refspec，静默透传只会换来一条与真实
+            # 原因无关的报错（例如地址被反引号包裹 → protocol '`https' is not supported）。
+            logger.critical(f"无法识别的参数，既不是有效的仓库地址，也不是 git 选项: {redact_url(cleaned)}")
+            logger.critical("若这是仓库地址，请去掉首尾的反引号/引号；"
+                            "若要给 git 透传参数，请使用以 - 开头的选项形式。")
+            sys.exit(1)
         new.append(arg)
         i += 1
     if need_auto_user:
@@ -283,7 +310,7 @@ def get_branch_tracking_url(git_bin: str, branch: str, repo_root: Path = None) -
 
 
 def run_shell(git_bin: str, args: list[str], realtime: bool = False, extra_env: dict = None,
-              cwd: Path = None) -> subprocess.CompletedProcess:
+              cwd: Path = None, abort_patterns: list[str] | None = None) -> subprocess.CompletedProcess:
     cmd = [git_bin] + args
     git_exe_path = Path(git_bin).resolve()
     git_bin_dir = git_exe_path.parent
@@ -303,13 +330,41 @@ def run_shell(git_bin: str, args: list[str], realtime: bool = False, extra_env: 
     proc = None
     try:
         if realtime:
-            proc = subprocess.Popen(cmd, env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    text=True, encoding="utf-8", errors="replace", bufsize=1)
+            proc = subprocess.Popen(cmd, env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             output_chunks = []
-            for char in iter(lambda: proc.stdout.read(1), ''):
-                sys.stdout.write(char)
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            recent = ""
+            aborted = False
+            # read1 只取“当前可读”的数据：git 进度用 \r 刷新且每次很短，
+            # 换成 read(4096) 会攒满 4096 字符才返回，看起来像卡死。
+            while True:
+                chunk = proc.stdout.read1(4096)
+                if not chunk:
+                    break
+                text = decoder.decode(chunk)
+                if text:
+                    sys.stdout.write(text)
+                    sys.stdout.flush()
+                    output_chunks.append(text)
+                    if abort_patterns:
+                        # 连接已断但 git 还会继续压缩/写 pack（例如 curl 28 之后仍打印
+                        # Writing objects 好几分钟）。命中关键字立刻杀掉进程树止损。
+                        recent = (recent + text.lower())[-512:]
+                        if any(pattern in recent for pattern in abort_patterns):
+                            logger.warning("⚠️ 检测到连接已失败，终止 git 进程，避免继续向死连接写 pack。")
+                            kill_process_tree(proc.pid, proc)
+                            aborted = True
+                            break
+            if aborted:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                sys.stdout.write(tail)
                 sys.stdout.flush()
-                output_chunks.append(char)
+                output_chunks.append(tail)
             retcode = proc.wait()
             return subprocess.CompletedProcess(cmd, retcode, stdout=''.join(output_chunks), stderr='')
         else:

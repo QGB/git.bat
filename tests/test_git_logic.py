@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -133,7 +134,7 @@ class PureFunctionTests(unittest.TestCase):
             ["-c", "http.connectTimeout=45", "-c", "http.lowSpeedLimit=1000",
              "-c", "http.lowSpeedTime=30", "lfs", "pull"],
             realtime=True,
-            extra_env={"GIT_CURL_VERBOSE": "1", "GIT_TRACE": "1", "GIT_TRANSFER_TRACE": "1"},
+            extra_env={"GIT_TRACE": "1", "GIT_TRANSFER_TRACE": "1"},
             cwd=Path("/tmp/repository"),
         )
 
@@ -182,6 +183,46 @@ class PureFunctionTests(unittest.TestCase):
             )
         self.assertIn("推送失败", log_error.call_args_list[0].args[0])
         run_shell.assert_called_once()
+
+    def test_http_408_is_retried_as_network_error(self):
+        result = subprocess.CompletedProcess(
+            ["git", "push"],
+            1,
+            stdout="error: RPC failed; HTTP 408 curl 22 The requested URL returned error: 408\n"
+                   "send-pack: unexpected disconnect while reading sideband packet\n"
+                   "fatal: the remote end hung up unexpectedly\n",
+        )
+        with patch.object(git_logic, "run_shell", return_value=result) as run_shell, \
+                patch.object(git_logic.logger, "warning") as log_warning, \
+                self.assertRaises(SystemExit):
+            git_logic.run_network_retry(
+                "git", ["push"], "推送", "https://github.com/qgbcs/gcode-2026.git", "main",
+                retry_count=2, retry_seconds=0,
+            )
+        self.assertEqual(run_shell.call_count, 2)
+        messages = " ".join(call.args[0] for call in log_warning.call_args_list)
+        self.assertIn("HTTP 408", messages)
+
+    def test_debug_mode_enables_curl_verbose_for_connection_details(self):
+        success = subprocess.CompletedProcess(["git", "push"], 0, stdout="")
+        with patch.object(git_logic, "run_shell", return_value=success) as run_shell:
+            git_logic.run_network_retry(
+                "git", ["push"], "推送", "https://example.invalid/repo.git", "main",
+                retry_count=1, is_debug=True,
+            )
+        extra_env = run_shell.call_args.kwargs["extra_env"]
+        self.assertEqual(extra_env.get("GIT_CURL_VERBOSE"), "1")
+        self.assertEqual(extra_env.get("GIT_TRACE"), "1")
+
+    def test_run_shell_aborts_immediately_on_connection_failure_output(self):
+        script = ("import time\n"
+                  "print('fatal: could not connect to server', flush=True)\n"
+                  "time.sleep(30)\n")
+        started = time.time()
+        result = git_logic.run_shell(sys.executable, ["-c", script], realtime=True,
+                                     abort_patterns=["could not connect to server"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertLess(time.time() - started, 15)
 
     def test_parse_size_str_supports_units_and_invalid_values(self):
         self.assertEqual(git_logic.parse_size_str("2gb"), 2 * 1024 ** 3)
@@ -267,6 +308,18 @@ class PureFunctionTests(unittest.TestCase):
     def test_preprocess_args_keeps_config_pairs_untouched(self):
         argv = ["git_logic.py", "push", "--config",
                 "http.proxy=socks5h://127.0.0.1:41080", "-c", "http.connectTimeout=45"]
+        with patch.object(sys, "argv", argv):
+            self.assertEqual(git_logic.preprocess_args(), argv)
+
+    def test_preprocess_args_accepts_log_mode_without_adding_push(self):
+        argv = ["git_logic.py", "log"]
+        with patch.object(sys, "argv", argv):
+            self.assertEqual(git_logic.preprocess_args(), argv)
+
+    def test_preprocess_args_keeps_log_count_option(self):
+        # -n 曾被 argparse 当成 -noask 的前缀缩写吃掉，导致 2 变成位置参数、
+        # git log 报 ambiguous argument '2'；现在 -n 是独立选项且值不被改写。
+        argv = ["git_logic.py", "-v", "3", "-r", "99", "log", "-n", "2"]
         with patch.object(sys, "argv", argv):
             self.assertEqual(git_logic.preprocess_args(), argv)
 
@@ -448,6 +501,98 @@ class StagedBlobAndChunkCommitTests(GitRepositoryTestCase):
 
         self.assertEqual(len(commit_ids), 1)
         self.assertEqual(self.run_git("log", "-1", "--format=%s").stdout.strip(), "small import")
+
+
+class GitHubRepoAutoCreateTests(unittest.TestCase):
+    def test_github_credentials_reads_password_then_username(self):
+        self.assertEqual(
+            git_logic.github_credentials("https://u:ghp_x@github.com/o/r.git"), ("u", "ghp_x"))
+        self.assertEqual(
+            git_logic.github_credentials("https://ghp_x@github.com/o/r.git"), ("", "ghp_x"))
+        self.assertIsNone(git_logic.github_credentials("https://u:pass@github.com/o/r.git"))
+        self.assertIsNone(git_logic.github_credentials("git@github.com:o/r.git"))
+
+    def test_without_token_skips_creation(self):
+        url = "https://github.com/acme/demo.git"
+        with patch.object(git_logic, "github_api_request") as api:
+            self.assertEqual(git_logic.ensure_github_repository(url), url)
+        api.assert_not_called()
+
+    def test_existing_repository_is_not_created(self):
+        url = "https://acme:ghp_secret@github.com/acme/demo.git"
+        with patch.object(git_logic, "github_api_request", return_value=(200, "{}")) as api:
+            self.assertEqual(git_logic.ensure_github_repository(url), url)
+        self.assertEqual(api.call_count, 1)
+        self.assertIn("/repos/acme/demo", api.call_args.args[0])
+        self.assertNotIn("ghp_secret", api.call_args.args[0])
+
+    def test_missing_repository_created_for_token_user(self):
+        url = "https://acme:ghp_secret@github.com/acme/demo.git"
+        responses = iter([(404, "{}"), (200, '{"login": "acme"}'), (201, "{}")])
+        with patch.object(git_logic, "github_api_request",
+                          side_effect=lambda *args, **kwargs: next(responses)) as api:
+            self.assertEqual(git_logic.ensure_github_repository(url), url)
+        self.assertEqual(api.call_args.args[0], "https://api.github.com/user/repos")
+        self.assertEqual(api.call_args.args[2], "POST")
+
+    def test_missing_org_repository_uses_org_endpoint(self):
+        url = "https://me:ghp_secret@github.com/my-org/demo.git"
+        responses = iter([(404, "{}"), (200, '{"login": "me"}'), (201, "{}")])
+        with patch.object(git_logic, "github_api_request",
+                          side_effect=lambda *args, **kwargs: next(responses)) as api:
+            self.assertEqual(git_logic.ensure_github_repository(url), url)
+        self.assertEqual(api.call_args.args[0], "https://api.github.com/orgs/my-org/repos")
+
+    def test_single_segment_url_is_completed_with_login(self):
+        url = "https://qgbcs:ghp_secret@github.com/demo"
+        responses = iter([(200, '{"login": "qgbcs"}'), (404, "{}"), (201, "{}")])
+        with patch.object(git_logic, "github_api_request",
+                          side_effect=lambda *args, **kwargs: next(responses)):
+            self.assertEqual(git_logic.ensure_github_repository(url),
+                             "https://qgbcs:ghp_secret@github.com/qgbcs/demo.git")
+
+    def test_owner_only_url_uses_project_folder_name(self):
+        url = "https://qgbcs:ghp_secret@github.com/qgbcs/"
+        responses = iter([(200, '{"login": "qgbcs"}'), (404, "{}"), (201, "{}")])
+        with patch.object(git_logic, "github_api_request",
+                          side_effect=lambda *args, **kwargs: next(responses)) as api:
+            self.assertEqual(
+                git_logic.ensure_github_repository(url, fallback_name="gcode=2026"),
+                "https://qgbcs:ghp_secret@github.com/qgbcs/gcode-2026.git")
+        self.assertEqual(api.call_args.args[0], "https://api.github.com/user/repos")
+
+    def test_bare_host_url_uses_project_folder_name(self):
+        url = "https://qgbcs:ghp_secret@github.com/"
+        responses = iter([(200, '{"login": "qgbcs"}'), (404, "{}"), (201, "{}")])
+        with patch.object(git_logic, "github_api_request",
+                          side_effect=lambda *args, **kwargs: next(responses)):
+            self.assertEqual(git_logic.ensure_github_repository(url, fallback_name="demo"),
+                             "https://qgbcs:ghp_secret@github.com/qgbcs/demo.git")
+
+    def test_owner_only_url_without_folder_name_fails(self):
+        url = "https://qgbcs:ghp_secret@github.com/qgbcs/"
+        with patch.object(git_logic, "github_api_request",
+                          return_value=(200, '{"login": "qgbcs"}')):
+            self.assertIsNone(git_logic.ensure_github_repository(url))
+
+    def test_sanitize_repo_name_replaces_invalid_characters(self):
+        self.assertEqual(git_logic.sanitize_repo_name("gcode=2026"), "gcode-2026")
+        self.assertEqual(git_logic.sanitize_repo_name(" a b "), "a-b")
+        self.assertEqual(git_logic.sanitize_repo_name("ok.name_1"), "ok.name_1")
+
+    def test_invalid_token_is_reported_without_creation(self):
+        url = "https://me:ghp_bad@github.com/me/demo.git"
+        with patch.object(git_logic, "github_api_request", return_value=(401, "{}")) as api:
+            self.assertIsNone(git_logic.ensure_github_repository(url))
+        self.assertEqual(api.call_count, 1)
+
+    def test_preprocess_args_keeps_create_repo_flag(self):
+        argv = ["git_logic.py", "push", "--create-repo",
+                "https://u:ghp_x@github.com/r"]
+        with patch.object(sys, "argv", argv):
+            self.assertEqual(git_logic.preprocess_args(),
+                             ["git_logic.py", "push", "--create-repo",
+                              "--remote", "https://u:ghp_x@github.com/r"])
 
 
 if __name__ == "__main__":

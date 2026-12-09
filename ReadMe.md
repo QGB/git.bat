@@ -1,5 +1,9 @@
 
-#todo ？ 2026年8月3日 05点57分
+```
+U.cd(r'D:\test\github\git.bat')
+!C:\QGB\miniforge3\python.exe -c "import aliyun_git as a; print('repo id:', a._ensure_repo('2026', return_id=True))"
+```
+
 
 快速运行本地测试：
 
@@ -45,3 +49,4 @@ python3 -m git --help
 ./generate-single-file --output build/git_logic.py
 ./generate-single-file --output build/git_logic.py --check
 ```
+
