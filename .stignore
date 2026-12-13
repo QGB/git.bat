@@ -1,0 +1,3 @@
+(?d)__pycache__
+(?d)*.pyc
+(?d).trae_remote_fetch.log

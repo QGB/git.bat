@@ -199,6 +199,17 @@ _URL_CRED = re.compile(r"(https?://[^/\s:@]+:)[^@\s]+@")
 _AUTH_HEADER = re.compile(r"(?i)(authorization\s*:\s*(?:basic|token|bearer)\s+)\S+")
 
 
+def strip_shell_wrapping(value: str, label: str) -> str:
+    """容忍从 cmd/PowerShell 粘贴时带进来的反引号或成对引号。"""
+    text = (value or "").strip()
+    while len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        text = text[1:-1].strip()
+    if "`" in text:
+        LOGGER.warning(f"{label} 含有反引号（cmd/PowerShell 里反引号不是引号），已自动去掉")
+        text = text.replace("`", "").strip()
+    return text
+
+
 def redact_text(text: str) -> str:
     text = _AUTH_HEADER.sub(r"\1***", text)
     return _URL_CRED.sub(r"\1***@", text)
@@ -1118,13 +1129,50 @@ def git_upload_chunk(cfg, entry: dict, chunk_path: Path) -> dict:
                 return {"status": "uploaded", "attempts": attempt, "ref": entry["ref"]}
             last_error = scrub((push.stderr or push.stdout or "").strip()[-800:], cfg.remote)
             lowered = last_error.lower()
-            if any(token in lowered for token in ("permission denied", "403",
-                                                  "authentication failed",
-                                                  "invalid username or password",
-                                                  "repository not found")):
-                raise SplitError(f"git 推送被拒绝（认证/权限问题，不重试）: {cfg.redacted}\n{last_error}")
-            LOGGER.warning(f"第 {entry['index']:04d} 块推送失败（{attempt}/{cfg.retry}）: "
-                           f"{last_error.splitlines()[-1] if last_error else '未知错误'}")
+            # 连接在提交确认阶段被重置时，远端 ref 可能已经创建；
+            # 用 ls-remote 对比本地 HEAD，避免把已成功的块当失败重传 100MB。
+            try:
+                local_sha = git_or_fail(git, ["rev-parse", "HEAD"], repo_dir).strip()
+                probe = run_git(git, network_config(cfg.proxy) +
+                                ["ls-remote", cfg.remote, entry["ref"]],
+                                cwd=repo_dir, timeout=min(cfg.timeout, 60))
+                remote_sha = ""
+                if probe.returncode == 0:
+                    for line in (probe.stdout or "").splitlines():
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[1] == entry["ref"]:
+                            remote_sha = parts[0]
+                            break
+                if remote_sha and remote_sha == local_sha:
+                    LOGGER.info(f"✅ [{entry['index']:04d}] 远端已存在该 ref"
+                                f"（连接在确认阶段被重置，按成功处理）")
+                    return {"status": "uploaded", "attempts": attempt, "ref": entry["ref"]}
+            except SplitError:
+                pass
+            transient_markers = (
+                "empty reply from server", "connection was reset", "connection reset",
+                "recv failure", "send failure", "could not connect",
+                "connection timed out", "operation timed out", "unexpected eof",
+                "ssl_connect", "tls", "broken pipe",
+            )
+            fatal_markers = (
+                "invalid username or token", "bad credentials", "permission denied",
+                "403", "repository not found", "invalid username or password",
+            )
+            is_transient = any(token in lowered for token in transient_markers)
+            # “Empty reply / 连接重置”时 git 常附带 Authentication failed，
+            # 这类是网络层中断，不能当权限问题直接放弃，应重试。
+            if not is_transient and any(token in lowered for token in fatal_markers):
+                raise SplitError(f"git 推送被拒绝（认证/权限问题，不重试）: {cfg.redacted}\n"
+                                 f"{last_error}\n"
+                                 "提示：确认 token 有效；--remote 请用双引号包住，"
+                                 "不要把反引号或尖括号一起粘进去。")
+            if is_transient:
+                LOGGER.warning(f"第 {entry['index']:04d} 块网络中断（{attempt}/{cfg.retry}）: "
+                               f"{last_error.splitlines()[-1] if last_error else '未知错误'}")
+            else:
+                LOGGER.warning(f"第 {entry['index']:04d} 块推送失败（{attempt}/{cfg.retry}）: "
+                               f"{last_error.splitlines()[-1] if last_error else '未知错误'}")
         finally:
             rmtree_force(repo_dir)
         if attempt < cfg.retry:
@@ -1921,11 +1969,16 @@ def run_upload(args) -> int:
     suffix = COMPRESS_SUFFIX[compression]
     ref_prefix = args.ref_prefix or (previous or {}).get("ref_prefix") or f"large-split/{key}"
 
-    remote = (args.remote or (previous or {}).get("remote")
-              or os.environ.get("GIT_REMOTE", ""))
-    token = (args.token or (previous or {}).get("token")
-             or os.environ.get("GITHUB_TOKEN") or os.environ.get("ALIYUN_TOKEN") or "")
-    proxy = args.proxy or (previous or {}).get("proxy") or os.environ.get("GIT_PROXY", "")
+    remote = strip_shell_wrapping(
+        args.remote or (previous or {}).get("remote") or os.environ.get("GIT_REMOTE", ""),
+        "--remote")
+    token = strip_shell_wrapping(
+        args.token or (previous or {}).get("token")
+        or os.environ.get("GITHUB_TOKEN") or os.environ.get("ALIYUN_TOKEN") or "",
+        "--token")
+    proxy = strip_shell_wrapping(
+        args.proxy or (previous or {}).get("proxy") or os.environ.get("GIT_PROXY", ""),
+        "--proxy")
     domain = args.domain or (previous or {}).get("domain") or ""
     org_id = args.org_id or (previous or {}).get("org_id") or ""
     repo_name = args.repo_name or (previous or {}).get("repo_name") or ""
@@ -2392,9 +2445,9 @@ def run_restore(args) -> int:
         raise SplitError(f"输出文件已存在: {output}（加 --overwrite 覆盖）")
     output.parent.mkdir(parents=True, exist_ok=True)
 
-    remote = args.remote or data.get("remote") or ""
-    token = args.token or data.get("token") or ""
-    proxy = args.proxy or data.get("proxy") or ""
+    remote = strip_shell_wrapping(args.remote or data.get("remote") or "", "--remote")
+    token = strip_shell_wrapping(args.token or data.get("token") or "", "--token")
+    proxy = strip_shell_wrapping(args.proxy or data.get("proxy") or "", "--proxy")
     if backend in ("git", "release", "github") and not remote:
         hint = redact_url_keep_user(data.get("remote_hint", ""))
         raise SplitError(f"{backend} 还原需要 --remote <仓库地址>"

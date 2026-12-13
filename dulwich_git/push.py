@@ -235,7 +235,7 @@ def push_target(repo,a,remote,ref,target,endpoint,auths,cache,done,lease=None): 
                 if old==target:LOG.info("远端已是目标提交,可能上次成功后响应丢失: %s",target.decode());return {}
                 if lease is not None and old!=lease:raise StopPush("force-with-lease 条件不满足,远端已变化")
                 if not a.force and lease is None and not ancestor(repo,old,target):raise StopPush("non-fast-forward:远端不是本地目标祖先;请先获取/合并远端历史,重试不能解决")
-                if holder["pointers"] is None:holder["pointers"]=outgoing_lfs(repo,refs,target,a) # 53 秒级全历史扫描只做一次
+                if holder["pointers"] is None:holder["pointers"]={} if a.upload_mode else outgoing_lfs(repo,refs,target,a) # 快照模式不解释 LFS 指针
                 upload_lfs(net,endpoint,holder["pointers"],cache,ref,done);return {ref:target} # LFS 任一失败则 pack 不开始;done 集合跨重试去重
             def generate(have,want,**kwargs):
                 kwargs["progress"]=pp
@@ -377,7 +377,7 @@ def lfs_settings(repo,config,remote,remote_name,a,auths): # 支持独立 LFS end
     if token:auths[origin(clean)]=token
     return clean.rstrip("/")+"/objects/batch"
 def preprocess(argv): # 与参考脚本一致:-m 后全部构成消息;-u 不吞 push/URL
-    out=[];i=0;value_flags={"--repo","--repo-path","--path","-path","-p","--branch","-b","--size","-s","--threshold","--retry","-retry","-r","--retry-wait","--retry-seconds","--verbose","-v","--connect-timeout","--io-timeout","--low-speed-limit","--low-speed-time","--progress-interval","--max-commit-size","--max-pack-size","--max-blob-size","--http-chunk-size","--chunk-size","--name","--email","--proxy","--ca-file","--lfs-url","--push-option"}
+    out=[];i=0;value_flags={"--repo","--repo-path","--path","-path","-p","--branch","-b","--size","-s","--threshold","--retry","-retry","-r","--retry-wait","--retry-seconds","--verbose","-v","--connect-timeout","--io-timeout","--low-speed-limit","--low-speed-time","--progress-interval","--max-commit-size","--max-pack-size","--max-blob-size","--http-chunk-size","--chunk-size","--name","--email","--proxy","--ca-file","--lfs-url","--push-option","--gitignore"}
     while i<len(argv):
         arg=argv[i]
         if arg in ("-m","--message","--commit-msg","--commit_msg"):
@@ -408,6 +408,9 @@ def make_parser():
     p.add_argument("--retry","-retry","-r",type=int,default=10);p.add_argument("--retry-wait","--retry-seconds",type=float,default=5);p.add_argument("--verbose","-v","-verbosity",type=int,default=2);p.add_argument("--connect-timeout",type=float,default=45);p.add_argument("--io-timeout",type=float,default=300);p.add_argument("--low-speed-limit",type=int,default=10);p.add_argument("--low-speed-time",type=float,default=60);p.add_argument("--progress-interval",type=float,default=.5)
     p.add_argument("--http-chunk-size","--chunk-size",type=parse_size,default=100*1024**2,help="单个 git-receive-pack 请求体阈值(按缺失普通Blob原始量计),超出则用临时分支检查点切成多个请求;0=关闭切分;LFS 不受影响")
     p.add_argument("--proxy");p.add_argument("--no-proxy",action="store_true");p.add_argument("--ca-file");p.add_argument("--lfs-url");p.add_argument("--no-auto-lfs",action="store_true");p.add_argument("--renormalize",action="store_true");p.add_argument("--force",action="store_true");p.add_argument("--force-with-lease",nargs="?",const="auto");p.add_argument("--set-upstream",action="store_true");p.add_argument("--push-option",action="append",default=[]);p.add_argument("--atomic",action="store_true");p.add_argument("--self-test",action="store_true")
+    files=p.add_mutually_exclusive_group()
+    files.add_argument("--all-files",action="store_true",help="无条件上传工作区全部文件:不读 .gitignore/全局排除、包含任意层 .git 目录、绕过 Git 路径校验;仍受本机文件系统可创建名字的限制")
+    files.add_argument("--gitignore",choices=["top","recursive"],help="只按 .gitignore 排除后上传其余全部文件(含 .git 目录):top=只读顶层 .gitignore;recursive=同时读各级子目录 .gitignore")
     return p
 def arguments(argv=None):
     p=make_parser();a=p.parse_args(preprocess(list(sys.argv[1:] if argv is None else argv)));a.trace=a.verbose>=3
@@ -418,6 +421,7 @@ def arguments(argv=None):
     if a.http_chunk_size<0:p.error("--http-chunk-size 不能为负(0 表示关闭切分)")
     if a.force and a.force_with_lease:p.error("--force 与 --force-with-lease 不能同时使用")
     if a.force_with_lease and a.force_with_lease!="auto" and not re.fullmatch("[0-9a-f]{40}",a.force_with_lease):p.error("--force-with-lease 需要 auto 或完整 40 位预期 ID")
+    a.upload_mode="all" if a.all_files else ("gitignore-"+a.gitignore if a.gitignore else None)
     return a
 def main(a):
     installed=version("dulwich");LOG.info("Dulwich 版本: %s | 网络: Python 标准库 http.client/socket/ssl",installed)

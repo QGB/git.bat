@@ -37,6 +37,40 @@ def ignore_manager(repo,config): # 优先级低到高:core.excludesfile < info/e
     try:filters.append(IgnoreFilter.from_path(info,ignorecase))
     except (FileNotFoundError,NotADirectoryError):pass
     return SafeIgnore(str(repo.path),filters,ignorecase)
+def scan_path(path): # Windows 扩展长度路径:可扫描/读取结尾点、结尾空格、CON 等 Win32 无法直接打开的 NTFS 名字
+    if os.name!="nt":return Path(path)
+    value=os.path.abspath(str(path))
+    return Path(value if value.startswith("\\\\?\\") else "\\\\?\\"+value)
+def same_scan_path(left,right): # 比较扩展路径与普通路径是否为同一位置
+    def norm(p):
+        value=os.path.normcase(os.path.abspath(str(p)))
+        return value[4:] if value.startswith("\\\\?\\") else value
+    return norm(left)==norm(right)
+class TopIgnore: # 只应用顶层 .gitignore:不加载子目录 .gitignore、全局 excludesFile 与 info/exclude
+    def __init__(self,filter):self.filter=filter
+    def is_ignored(self,path):return self.filter.is_ignored(path)
+def walk_raw(repo,ignore): # 快照扫描:不跳过 .git(仅排除当前仓库控制目录)、不转 gitlink、不校验 Git 路径
+    root=Path(repo.path);scan=scan_path(root);control=repo.controldir();files={};skipped=0;count=0;last=time.monotonic()
+    def ignored(rel,is_dir):
+        return ignore is not None and ignore.is_ignored(os.fsdecode(rel)+("/" if is_dir else "")) is True
+    def add(path):
+        nonlocal count,last
+        rel=path.relative_to(scan).as_posix();files[os.fsencode(rel)]=path;count+=1
+        if time.monotonic()-last>=1:LOG.info("扫描文件: %d | 已排除: %d | 当前: %s",count,skipped,rel);last=time.monotonic()
+    for base,dirs,names in os.walk(str(scan),topdown=True,followlinks=False):
+        current=Path(base);keep=[]
+        for name in dirs:
+            path=current/name;rel=path.relative_to(scan).as_posix()
+            if same_scan_path(path,control):continue # 正在写入的 .git/index.lock 等控制文件不能自引用
+            if ignored(rel,True):skipped+=1;continue
+            if path.is_symlink():add(path);continue
+            keep.append(name)
+        dirs[:]=keep
+        for name in names:
+            path=current/name;rel=path.relative_to(scan).as_posix()
+            if ignored(rel,False):skipped+=1;continue
+            add(path)
+    LOG.info("扫描完成: %d 项 | 已排除: %d 项",count,skipped);return files
 def attr_words(line): # 解析 .gitattributes 一行:支持 C 引号路径(dulwich 自带 split 不识别空格引号)
     line=line.strip()
     if not line or line.startswith(b"#"):return None,[]
@@ -295,6 +329,8 @@ def rebuild_attributes(repo,a,manager,old_entries,large): # LFS 规则严格按�
     if changed:atomic_write(target,new);LOG.info(".gitattributes 按阈值重建: LFS 精确规则 %d 条(已清除通配/过期规则)",len(rules))
     return changed,target
 def stage_all(repo,index,a,config,cache): # 直接写 Blob 与索引项,替代 porcelain.add,永不触发 filter.lfs 外部进程;LFS 身份只由阈值决定
+    mode=getattr(a,"upload_mode",None)
+    if mode:return stage_snapshot(repo,index,a,config,mode)
     if any(not isinstance(e,IndexEntry) for _,e in index.items()):raise StopPush("索引存在未解决冲突,拒绝自动提交")
     if any(stat.S_ISDIR(e.mode) or (e.flags&0x4000) for _,e in index.items()):raise StopPush("稀疏索引/skip-worktree 不受支持,请先展开")
     manager=ignore_manager(repo,config);files=walk_candidates(repo,index,manager,config);attrs=Attributes(repo,config,index);old_entries=dict(index.items());root=Path(repo.path);large={}
@@ -347,6 +383,29 @@ def stage_all(repo,index,a,config,cache): # 直接写 Blob 与索引项,替代 p
     for rel in list(index):
         if rel not in seen:del index[rel]
     LOG.info("索引暂存完成 | LFS 新指纹: %d | 零拷贝 | 未调用任何外部过滤器",payloads)
+def stage_snapshot(repo,index,a,config,mode): # --all-files / --gitignore:按工作区快照原样上传,不做 LFS、换行转换与 .gitattributes 重建
+    if any(not isinstance(e,IndexEntry) for _,e in index.items()):raise StopPush("索引存在未解决冲突,拒绝自动提交")
+    if any(stat.S_ISDIR(e.mode) or (e.flags&0x4000) for _,e in index.items()):raise StopPush("稀疏索引/skip-worktree 不受支持,请先展开")
+    ignorecase=config.get_boolean((b"core",),b"ignorecase",False);ignore=None
+    if mode=="gitignore-top":
+        path=Path(repo.path)/".gitignore"
+        try:ignore=TopIgnore(IgnoreFilter.from_path(path,ignorecase))
+        except (FileNotFoundError,NotADirectoryError):pass
+    elif mode=="gitignore-recursive":ignore=SafeIgnore(str(repo.path),[],ignorecase)
+    files=walk_raw(repo,ignore);tracked=dict(index.items());lookup={os.fsdecode(k).casefold():k for k in tracked} if ignorecase else {};fmode=config.get_boolean((b"core",),b"filemode",os.name!="nt");seen=set()
+    for rel,path in sorted(files.items()):
+        oldkey=rel if rel in tracked else lookup.get(os.fsdecode(rel).casefold());old=tracked.get(oldkey);st=path.lstat()
+        if stat.S_ISLNK(st.st_mode):data=os.fsencode(os.readlink(path));entry_mode=0o120000
+        elif stat.S_ISREG(st.st_mode):
+            if st.st_size>=a.max_blob_size:raise StopPush(f"普通 Blob 超过允许大小: {os.fsdecode(rel)};可调大 --max-blob-size")
+            data=read_regular(path);executable=(fmode and st.st_mode&0o111) or (not fmode and old is not None and old.mode==0o100755);entry_mode=0o100755 if executable else 0o100644
+        else:continue
+        blob=Blob.from_string(data);repo.object_store.add_object(blob)
+        if oldkey is not None and oldkey!=rel:del index[oldkey]
+        index[rel]=index_entry_from_stat(st,blob.id,mode=entry_mode);seen.add(rel)
+    for rel in list(index):
+        if rel not in seen:del index[rel]
+    LOG.info("索引快照完成: %d 个文件 | 模式 %s | 跳过忽略/LFS/换行转换",len(files),mode)
 def atomic_write(path,data): # 同目录临时文件原子替换,失败不留半写文件,不覆盖符号链接
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
     if path.is_symlink():raise StopPush(f"拒绝覆盖符号链接: {path}")
